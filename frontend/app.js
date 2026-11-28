@@ -77,6 +77,13 @@
   var searchTimeout = null;
   var lastRouteData = null;
 
+  // ── Route comparison state ───────────────────────────────────
+  var navRouteOptions = [];
+  var selectedRouteId = null;
+  var navRoutePolylines = {};
+  var navLegacyFallback = false;
+  var navDetailsOpen = false;
+
   var REPLAY_START = "2024-08-11";
 
   // ── GPS live tracking state ──────────────────────────────────
@@ -242,26 +249,138 @@
     btnRoute.disabled = !(origin && destination);
   }
 
-  // ── Draw route on nav map ────────────────────────────────────
+  // ── Draw routes on nav map ───────────────────────────────────
   function clearNavMap() {
     if (navRouteLayer) navRouteLayer.clearLayers();
+  }
+
+  var ROUTE_COLORS = {
+    fastest: "#2563eb",
+    shortest: "#f97316",
+    least_congested: "#16a34a"
+  };
+
+  function routeColor(id) {
+    return ROUTE_COLORS[id] || "#2563eb";
+  }
+
+  function formatDistance(km) {
+    if (typeof km !== "number" || !isFinite(km)) return "\u2014";
+    if (km < 1) return Math.round(km * 1000) + " m";
+    return km.toFixed(2) + " km";
+  }
+
+  function formatEta(min) {
+    if (typeof min !== "number" || !isFinite(min)) return "\u2014";
+    if (min < 1) return "<1 min";
+    return "~" + Math.round(min) + " min";
+  }
+
+  function formatRatio(value) {
+    if (typeof value !== "number" || !isFinite(value)) return "\u2014";
+    return value.toFixed(2);
+  }
+
+  function normalizeRouteOptions(data) {
+    var opts = (data && Array.isArray(data.route_options)) ? data.route_options : [];
+
+    if (opts.length > 0) {
+      navLegacyFallback = false;
+      return opts.map(function (o, i) {
+        return {
+          id: o.id || (i === 0 ? "fastest" : "option_" + i),
+          label: o.label || (i === 0 ? "Fastest" : "Route " + (i + 1)),
+          objective: o.objective || "",
+          distance_km: typeof o.distance_km === "number" ? o.distance_km : 0,
+          eta_minutes: typeof o.eta_minutes === "number" ? o.eta_minutes : 0,
+          mean_ratio: typeof o.mean_ratio === "number" ? o.mean_ratio : 0,
+          max_ratio: typeof o.max_ratio === "number" ? o.max_ratio : 0,
+          search_time_seconds: typeof o.search_time_seconds === "number" ? o.search_time_seconds : 0,
+          edge_count: typeof o.edge_count === "number" ? o.edge_count : (o.route ? o.route.length : 0),
+          synthetic_reverse_edges: typeof o.synthetic_reverse_edges === "number" ? o.synthetic_reverse_edges : 0,
+          warnings: Array.isArray(o.warnings) ? o.warnings : [],
+          route: Array.isArray(o.route) ? o.route : [],
+          route_coordinates: Array.isArray(o.route_coordinates) ? o.route_coordinates : []
+        };
+      });
+    }
+
+    // Backward compatibility: older API responses have no route_options.
+    navLegacyFallback = true;
+    return [{
+      id: "fastest",
+      label: "Fastest",
+      objective: "predicted_travel_time",
+      distance_km: typeof data.distance_km === "number" ? data.distance_km : 0,
+      eta_minutes: typeof data.eta_minutes === "number" ? data.eta_minutes : 0,
+      mean_ratio: typeof data.mean_ratio === "number" ? data.mean_ratio : 0,
+      max_ratio: typeof data.max_ratio === "number" ? data.max_ratio : 0,
+      search_time_seconds: typeof data.search_time_seconds === "number" ? data.search_time_seconds : 0,
+      edge_count: data.route ? data.route.length : 0,
+      synthetic_reverse_edges: typeof data.synthetic_reverse_edges === "number" ? data.synthetic_reverse_edges : 0,
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      route: Array.isArray(data.route) ? data.route : [],
+      route_coordinates: Array.isArray(data.route_coordinates) ? data.route_coordinates : []
+    }];
+  }
+
+  function selectedOption() {
+    if (!navRouteOptions.length) return null;
+    for (var i = 0; i < navRouteOptions.length; i++) {
+      if (navRouteOptions[i].id === selectedRouteId) return navRouteOptions[i];
+    }
+    return navRouteOptions[0];
+  }
+
+  function applyRouteSelection() {
+    Object.keys(navRoutePolylines).forEach(function (id) {
+      var polyline = navRoutePolylines[id];
+      if (!polyline) return;
+      var isSelected = id === selectedRouteId;
+      polyline.setStyle({
+        weight: isSelected ? 6 : 3,
+        opacity: isSelected ? 0.95 : 0.35
+      });
+      if (isSelected) polyline.bringToFront();
+    });
+  }
+
+  function selectRoute(id) {
+    if (!id) return;
+    selectedRouteId = id;
+    applyRouteSelection();
+    if (lastRouteData) renderNavResult(lastRouteData);
   }
 
   function drawRouteOnNavMap(data) {
     initNavMap();
     clearNavMap();
-    var coords = data.route_coordinates;
-    if (!coords || coords.length < 2) return;
+    navRoutePolylines = {};
 
-    var latlngs = coords.map(function (c) { return [c[0], c[1]]; });
+    navRouteOptions = normalizeRouteOptions(data);
+    selectedRouteId = navRouteOptions.length ? navRouteOptions[0].id : null;
 
-    var polyline = L.polyline(latlngs, {
-      color: '#2563eb',
-      weight: 5,
-      opacity: 0.85,
-      lineJoin: 'round',
-      lineCap: 'round'
-    }).addTo(navRouteLayer);
+    var allBounds = L.latLngBounds([]);
+    var hasRoute = false;
+
+    navRouteOptions.forEach(function (option) {
+      var coords = option.route_coordinates;
+      if (!coords || coords.length < 2) return;
+
+      var latlngs = coords.map(function (c) { return [c[0], c[1]]; });
+      var polyline = L.polyline(latlngs, {
+        color: routeColor(option.id),
+        weight: 3,
+        opacity: 0.35,
+        lineJoin: 'round',
+        lineCap: 'round'
+      }).addTo(navRouteLayer);
+
+      polyline.on("click", function () { selectRoute(option.id); });
+      navRoutePolylines[option.id] = polyline;
+      allBounds.extend(polyline.getBounds());
+      hasRoute = true;
+    });
 
     var oLat = data.origin.latitude, oLon = data.origin.longitude;
     var dLat = data.destination.actual_latitude || data.destination.latitude;
@@ -283,25 +402,25 @@
       createOrUpdateUserMarker(lastGpsPosition.lat, lastGpsPosition.lng, lastGpsPosition.accuracy);
     }
 
-    var bounds = polyline.getBounds();
-    if (bounds.isValid()) {
+    if (hasRoute && allBounds.isValid()) {
       var isMobile = window.innerWidth <= 600;
       var padVert = isMobile ? 60 : 80;
       var padHoriz = isMobile ? 30 : 50;
-      navMap.fitBounds(bounds, { padding: [padVert, padHoriz], maxZoom: 16 });
+      navMap.fitBounds(allBounds, { padding: [padVert, padHoriz], maxZoom: 16 });
     }
 
     setTimeout(function () { if (navMap) navMap.invalidateSize(); }, 150);
+    applyRouteSelection();
   }
 
   // ── Render route summary into nav bottom card ────────────────
   function renderNavResult(data) {
+    var options = navRouteOptions.length ? navRouteOptions : normalizeRouteOptions(data);
+    if (!navRouteOptions.length) navRouteOptions = options;
+
+    var selected = selectedOption() || options[0];
     var originLabel = origin ? origin.label : "Origin";
     var destLabel = destination ? destination.label : "Destination";
-    var dist = data.distance_km;
-    var eta = data.eta_minutes;
-    var distStr = dist < 1 ? Math.round(dist * 1000) + " m" : dist.toFixed(2) + " km";
-    var etaStr = eta < 1 ? "<1 min" : "~" + Math.round(eta) + " min";
 
     var h = "";
     h += '<div class="nav-route-found">Route found</div>';
@@ -314,39 +433,68 @@
       h += '<div class="nav-traffic-badge nav-traffic-historical">Historical traffic data</div>';
     }
 
+    // Route comparison cards (hidden for legacy single-route responses)
+    if (!navLegacyFallback && options.length > 0) {
+      h += '<div class="nav-options" role="list" style="grid-template-columns:repeat(' + options.length + ',1fr)">';
+      options.forEach(function (opt, idx) {
+        var isSel = selected && opt.id === selected.id;
+        var color = routeColor(opt.id);
+        h += '<button type="button" class="nav-option' + (isSel ? ' is-selected' : '') + '"';
+        h += ' style="--route-color:' + color + '"';
+        h += ' data-action="select-route" data-route-index="' + idx + '"';
+        h += ' aria-pressed="' + (isSel ? 'true' : 'false') + '">';
+        h += '<span class="nav-option-swatch" style="background:' + color + '"></span>';
+        h += '<span class="nav-option-label">' + escHtml(opt.label) + '</span>';
+        h += '<span class="nav-option-metric">' + formatEta(opt.eta_minutes) + '</span>';
+        h += '<span class="nav-option-sub">' + formatDistance(opt.distance_km) + '</span>';
+        h += '<span class="nav-option-ratio">Mean ratio ' + formatRatio(opt.mean_ratio) + '</span>';
+        h += '</button>';
+      });
+      h += '</div>';
+    }
+
     h += '<div class="nav-endpoints">';
     h += '<div class="nav-ep"><span class="marker-dot" style="background:#16a34a"></span><span class="ep-name">' + escHtml(originLabel) + '</span></div>';
     h += '<div class="nav-connector"></div>';
     h += '<div class="nav-ep"><span class="marker-dot" style="background:#dc2626"></span><span class="ep-name">' + escHtml(destLabel) + '</span></div>';
     h += '</div>';
     h += '<div class="nav-metrics">';
-    h += '<div><div class="metric-val">' + distStr + '</div><div class="metric-lbl">Distance</div></div>';
-    h += '<div><div class="metric-val">' + etaStr + '</div><div class="metric-lbl">Estimated time</div></div>';
+    h += '<div><div class="metric-val">' + formatDistance(selected.distance_km) + '</div><div class="metric-lbl">Distance</div></div>';
+    h += '<div><div class="metric-val">' + formatEta(selected.eta_minutes) + '</div><div class="metric-lbl">Estimated time</div></div>';
     h += '</div>';
 
     // Collapsible technical details
-    h += '<button class="nav-details-toggle" data-action="toggle-nav-details">';
+    h += '<button class="nav-details-toggle' + (navDetailsOpen ? ' open' : '') + '" data-action="toggle-nav-details">';
     h += '<span>Route details</span><span class="toggle-arrow">&#9660;</span>';
     h += '</button>';
-    h += '<div class="nav-details-body" id="nav-details-body">';
+    h += '<div class="nav-details-body' + (navDetailsOpen ? ' open' : '') + '" id="nav-details-body">';
     h += '<div class="nav-details-body-inner">';
+    if (!navLegacyFallback) {
+      h += navDetailMetric("Selected route", selected.label);
+    }
     h += navDetailMetric("Origin type", originType === "DEMO" ? "DEMO (test coordinate)" : "REAL (browser GPS)");
-    h += navDetailMetric("Origin snap", data.origin_snap_distance_m.toFixed(0) + " m");
-    h += navDetailMetric("Destination snap", data.destination_snap_distance_m.toFixed(0) + " m");
+    h += navDetailMetric("Origin snap", (data.origin_snap_distance_m || 0).toFixed(0) + " m");
+    h += navDetailMetric("Destination snap", (data.destination_snap_distance_m || 0).toFixed(0) + " m");
     if (data.destinationSnapFallback) {
       h += '<div class="nav-detail-metric"><span class="dm-label">Snap mode</span><span class="dm-val" style="color:#f59e0b">Extended (400-600m)</span></div>';
     }
-    h += navDetailMetric("Mean congestion ratio", data.mean_ratio.toFixed(4));
-    h += navDetailMetric("Max congestion ratio", data.max_ratio.toFixed(4));
-    h += navDetailMetric("Search time", data.search_time_seconds.toFixed(3) + " s");
-    h += navDetailMetric("Request time", data.request_time_seconds.toFixed(3) + " s");
-    h += navDetailMetric("Synthetic reverse edges", data.synthetic_reverse_edges);
-    if (data.route && data.route.length > 0) {
-      h += '<div class="nav-detail-segments">' + data.route.length + ' road segments in route</div>';
+    h += navDetailMetric("Mean congestion ratio", (selected.mean_ratio || 0).toFixed(4));
+    h += navDetailMetric("Max congestion ratio", (selected.max_ratio || 0).toFixed(4));
+    h += navDetailMetric(
+      navLegacyFallback ? "Search time" : "Predicted travel time",
+      (selected.search_time_seconds || 0).toFixed(3) + " s"
+    );
+    h += navDetailMetric("Request time", (data.request_time_seconds || 0).toFixed(3) + " s");
+    h += navDetailMetric("Synthetic reverse edges", selected.synthetic_reverse_edges);
+    if (selected.edge_count > 0) {
+      h += '<div class="nav-detail-segments">' + selected.edge_count + ' road segments in route</div>';
     }
-    if (data.warnings && data.warnings.length > 0) {
+    var warnings = (selected.warnings && selected.warnings.length)
+      ? selected.warnings
+      : (data.warnings || []);
+    if (warnings.length > 0) {
       h += '<div class="nav-detail-warnings">';
-      data.warnings.forEach(function (w) { h += escHtml(w) + "<br>"; });
+      warnings.forEach(function (w) { h += escHtml(w) + "<br>"; });
       h += '</div>';
     }
     h += '</div></div>';
@@ -565,11 +713,22 @@
   navBottomCard.addEventListener("click", function (e) {
     var target = e.target.closest("[data-action]");
     if (!target) return;
-    if (target.getAttribute("data-action") === "toggle-nav-details") {
+    var action = target.getAttribute("data-action");
+
+    if (action === "select-route") {
+      var index = parseInt(target.getAttribute("data-route-index"), 10);
+      if (!isNaN(index) && navRouteOptions[index]) {
+        selectRoute(navRouteOptions[index].id);
+      }
+      return;
+    }
+
+    if (action === "toggle-nav-details") {
       var body = navBottomCard.querySelector("#nav-details-body");
       if (body) {
         body.classList.toggle("open");
         target.classList.toggle("open");
+        navDetailsOpen = body.classList.contains("open");
       }
     }
   });

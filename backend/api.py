@@ -331,6 +331,27 @@ def _resolve_mode(departure_datetime: str, mode: str | None) -> str:
     return "forecast"
 
 
+# ── Route option serialization ───────────────────────────────────
+def _serialize_route_option(option) -> dict:
+    """Flatten one RouteResult into the public route_options contract."""
+    return {
+        "id": option.option_id,
+        "label": option.label,
+        "objective": option.objective,
+        "distance_km": option.total_distance_km,
+        "eta_minutes": option.reported_eta_minutes,
+        "search_time_seconds": option.search_time_seconds,
+        "mean_ratio": option.weighted_mean_ratio,
+        "max_ratio": option.max_ratio,
+        "edge_count": option.edge_count,
+        "synthetic_reverse_edges": option.synthetic_reverse_edge_count,
+        "optimization_cost": option.optimization_cost,
+        "warnings": option.warnings,
+        "route": option.path,
+        "route_coordinates": option.route_coordinates,
+    }
+
+
 # ── POST /route ──────────────────────────────────────────────────
 @app.post("/route")
 def post_route(req: RouteRequest):
@@ -434,56 +455,46 @@ def post_route(req: RouteRequest):
         raise HTTPException(status_code=500, detail=f"Graph weighting error: {e}")
     t_weight_done = time.perf_counter()
 
-    # ── Dijkstra routing ──
+    # ── Multi-objective routing on the same graph + traffic snapshot ──
     t_dijk = time.perf_counter()
     try:
-        from backend.route import dijkstra
+        from backend.route import generate_route_options
 
-        search_time, path_edges = dijkstra(
-            origin_id, dest_id, weighted_adj, graph.scc_nodes,
+        route_options = generate_route_options(
+            origin_id,
+            dest_id,
+            graph,
+            weighted_adj,
+            req.departure_datetime,
+            mode,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Routing error: {e}")
     t_dijk_done = time.perf_counter()
 
-    # ── Metrics + path reconstruction ──
-    from backend.route import compute_route_metrics, reconstruct_path
+    if not route_options:
+        raise HTTPException(status_code=400, detail="Routing error: NO_ROUTE_OPTIONS")
 
-    result = compute_route_metrics(
-        path_edges,
-        search_time,
-        origin_id,
-        dest_id,
-        req.departure_datetime,
-        mode,
-    )
-    result.warnings.append(
-        "R4 v1: all edges use departure-hour predicted ratios "
-        "(no hour-crossing update)"
-    )
+    primary = route_options[0]
 
+    # ── Extend every alternative to the actual destination when relaxed
+    #    destination snapping was used ──
+    if dest_used_fallback:
+        for option in route_options:
+            option.route_coordinates.append([dest_actual_lat, dest_actual_lon])
+
+    # ── Preserve the live-traffic warning on every alternative ──
     if traffic_info["source"] == "tomtom_live":
-        result.warnings.append(
+        live_warning = (
             f"Live TomTom traffic: {traffic_info['tomtom_segments_matched']} "
             f"segments overridden out of {traffic_info['tomtom_segments_queried']} queried"
         )
+        for option in route_options:
+            option.warnings.append(live_warning)
 
-    route_path = reconstruct_path(path_edges)
+    route_path = primary.path
+    route_coords = primary.route_coordinates
     elapsed = time.perf_counter() - t_start
-
-    # ── Extract ordered [lat, lon] coordinate sequence for map display ──
-    route_coords: list[list[float]] = []
-    if route_path:
-        seen_last = graph.nodes.get(route_path[0]["from_node"])
-        if seen_last is not None:
-            route_coords.append([seen_last[1], seen_last[0]])
-        for edge in route_path:
-            node_coord = graph.nodes.get(edge["to_node"])
-            if node_coord is not None:
-                route_coords.append([node_coord[1], node_coord[0]])
-        # Extend route to actual destination (may differ from snapped node)
-        if dest_used_fallback:
-            route_coords.append([dest_actual_lat, dest_actual_lon])
 
     return {
         "status": "success",
@@ -499,18 +510,21 @@ def post_route(req: RouteRequest):
             "actual_latitude": dest_actual_lat,
             "actual_longitude": dest_actual_lon,
         },
-        "distance_km": result.total_distance_km,
-        "eta_minutes": result.reported_eta_minutes,
-        "search_time_seconds": result.search_time_seconds,
-        "mean_ratio": result.weighted_mean_ratio,
-        "max_ratio": result.max_ratio,
-        "synthetic_reverse_edges": result.synthetic_reverse_edge_count,
+        # ── Legacy primary (Fastest) fields ──
+        "distance_km": primary.total_distance_km,
+        "eta_minutes": primary.reported_eta_minutes,
+        "search_time_seconds": primary.search_time_seconds,
+        "mean_ratio": primary.weighted_mean_ratio,
+        "max_ratio": primary.max_ratio,
+        "synthetic_reverse_edges": primary.synthetic_reverse_edge_count,
         "origin_snap_distance_m": origin_snap_m,
         "destination_snap_distance_m": dest_snap_m,
         "destinationSnapFallback": dest_used_fallback,
-        "warnings": result.warnings,
+        "warnings": primary.warnings,
         "route": route_path,
         "route_coordinates": route_coords,
+        # ── Multiple route comparison ──
+        "route_options": [_serialize_route_option(o) for o in route_options],
         "request_time_seconds": round(elapsed, 3),
         # ── Timing breakdown ──
         "timing_snap_seconds": round(t_snap_done - t_snap, 3),
@@ -518,6 +532,7 @@ def post_route(req: RouteRequest):
         "timing_tomtom_seconds": traffic_info.get("tomtom_query_seconds", 0),
         "timing_weight_seconds": round(t_weight_done - t_weight, 3),
         "timing_dijkstra_seconds": round(t_dijk_done - t_dijk, 3),
+        "timing_route_options_seconds": round(t_dijk_done - t_dijk, 3),
         # ── Traffic metadata ──
         "trafficSource": traffic_info["source"],
         "trafficDataAvailable": traffic_info["data_available"],

@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 import pickle
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -33,6 +34,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # ── Locked constants ──────────────────────────────────────────────
 R_MIN = 0.5
 C0 = 1.60
+
+WEIGHT_SNAPSHOT_WARNING = (
+    "R4 v1: all edges use departure-hour predicted ratios "
+    "(no hour-crossing update)"
+)
 
 GRAPH_DIR = str(PROJECT_ROOT / "cleaned" / "graph")
 
@@ -261,6 +267,12 @@ class RouteResult:
     observed_edge_count: int = 0
     synthetic_reverse_edge_count: int = 0
     warnings: list[str] = field(default_factory=list)
+    # Multi-route comparison metadata (defaults preserve the legacy contract)
+    option_id: str = ""
+    label: str = ""
+    objective: str = ""
+    optimization_cost: float = 0.0
+    route_coordinates: list[list[float]] = field(default_factory=list)
 
 
 def dijkstra(
@@ -268,13 +280,18 @@ def dijkstra(
     dest_node: int,
     weighted_adj: dict[int, list[WeightedEdge]],
     scc_nodes: set[int],
+    cost_fn: Callable[[WeightedEdge], float] | None = None,
 ) -> tuple[float, list[WeightedEdge]]:
     """Standard weighted Dijkstra with priority queue.
 
-    Returns (total_weight, path_edges) or raises if unreachable.
+    Returns (total_objective_cost, path_edges) or raises if unreachable.
     SCC restriction enforced: both endpoints must be in scc_nodes.
 
-    Raises ValueError for invalid nodes or unreachable destinations.
+    cost_fn optionally supplies a custom, strictly positive edge cost. When
+    omitted, the existing traffic-weighted ``weight_seconds`` is used.
+
+    Raises ValueError for invalid nodes, unreachable destinations, or
+    non-positive / non-finite edge costs.
     """
     # R4.8 SCC restriction
     if start_node not in scc_nodes:
@@ -306,7 +323,10 @@ def dijkstra(
             # R4.8: all edges must have endpoints in SCC
             if v not in scc_nodes:
                 continue
-            nd = d + we.weight_seconds
+            edge_cost = we.weight_seconds if cost_fn is None else cost_fn(we)
+            if not math.isfinite(edge_cost) or edge_cost <= 0:
+                raise ValueError("INVALID_EDGE_COST")
+            nd = d + edge_cost
             if nd < dist.get(v, float("inf")):
                 dist[v] = nd
                 pred[v] = (u, we)
@@ -469,6 +489,122 @@ def reconstruct_path(path_edges: list[WeightedEdge]) -> list[dict]:
     return path
 
 
+def build_route_coordinates(
+    path_edges: list[WeightedEdge],
+    nodes: dict,
+) -> list[list[float]]:
+    """Build the ordered ``[lat, lon]`` sequence for a route.
+
+    ``nodes`` maps ``node_id -> (lon, lat)``. The returned order matches the
+    original API inline reconstruction: first edge's from_node, then every
+    edge's to_node.
+    """
+    if not path_edges:
+        return []
+
+    coords: list[list[float]] = []
+    start_coord = nodes.get(path_edges[0].from_node)
+    if start_coord is not None:
+        coords.append([start_coord[1], start_coord[0]])
+
+    for we in path_edges:
+        node_coord = nodes.get(we.to_node)
+        if node_coord is not None:
+            coords.append([node_coord[1], node_coord[0]])
+    return coords
+
+
+# ── Multi-route comparison objectives ───────────────────────────
+def _fastest_edge_cost(we: WeightedEdge) -> float:
+    """Predicted travel time using the existing traffic-weighted cost."""
+    return we.weight_seconds
+
+
+def _shortest_edge_cost(we: WeightedEdge) -> float:
+    """Road distance in meters."""
+    return we.distance_m
+
+
+def _least_congested_edge_cost(we: WeightedEdge) -> float:
+    """Cumulative predicted excess delay above free-flow time.
+
+    free_flow_seconds = distance_m / (speed_limit_kmh / 3.6)
+    cost = free_flow_seconds * (max(clipped_ratio - 1, 0) + 0.001)
+
+    The 0.001 floor keeps every edge strictly positive while contributing
+    negligible cost to uncongested segments.
+    """
+    if we.speedLimit_kmh <= 0 or we.distance_m <= 0:
+        raise ValueError("INVALID_EDGE_COST")
+    free_flow_seconds = we.distance_m / (we.speedLimit_kmh / 3.6)
+    excess_ratio = max(we.clipped_ratio - 1.0, 0.0)
+    return free_flow_seconds * (excess_ratio + 0.001)
+
+
+ROUTE_OBJECTIVES = (
+    ("fastest", "Fastest", "predicted_travel_time", _fastest_edge_cost),
+    ("shortest", "Shortest", "distance", _shortest_edge_cost),
+    ("least_congested", "Least congested", "predicted_excess_delay",
+     _least_congested_edge_cost),
+)
+
+
+def generate_route_options(
+    start_node: int,
+    dest_node: int,
+    graph: GraphArtifacts,
+    weighted_adj: dict[int, list[WeightedEdge]],
+    departure_datetime: str = "",
+    mode: str = "",
+) -> list[RouteResult]:
+    """Generate up to three unique route alternatives on one graph snapshot.
+
+    Objectives are evaluated in order (Fastest, Shortest, Least congested) using
+    the same weighted adjacency. Duplicate paths are identified by their edge
+    sequence and omitted rather than fabricated.
+
+    Displayed ETA always uses the original predicted travel-time weights
+    (``weight_seconds``), regardless of the optimization objective.
+    """
+    options: list[RouteResult] = []
+    seen_signatures: set[tuple[str, ...]] = set()
+
+    for option_id, label, objective, cost_fn in ROUTE_OBJECTIVES:
+        objective_cost, path_edges = dijkstra(
+            start_node,
+            dest_node,
+            weighted_adj,
+            graph.scc_nodes,
+            cost_fn=cost_fn,
+        )
+
+        signature = tuple(we.edge_key for we in path_edges)
+        if signature in seen_signatures:
+            continue
+        seen_signatures.add(signature)
+
+        # ETA basis is ALWAYS the original predicted travel-time weight.
+        predicted_time_seconds = sum(we.weight_seconds for we in path_edges)
+
+        result = compute_route_metrics(
+            path_edges,
+            predicted_time_seconds,
+            start_node,
+            dest_node,
+            departure_datetime,
+            mode,
+        )
+        result.option_id = option_id
+        result.label = label
+        result.objective = objective
+        result.optimization_cost = objective_cost
+        result.route_coordinates = build_route_coordinates(path_edges, graph.nodes)
+        result.warnings.append(WEIGHT_SNAPSHOT_WARNING)
+        options.append(result)
+
+    return options
+
+
 # ── R4.11–R4.13  Route metrics + contract ────────────────────────
 def compute_route_metrics(
     path_edges: list[WeightedEdge],
@@ -569,10 +705,7 @@ def route(
             departure_datetime, mode,
         )
         # Static weight snapshot warning
-        warnings.append(
-            "R4 v1: all edges use departure-hour predicted ratios "
-            "(no hour-crossing update)"
-        )
+        warnings.append(WEIGHT_SNAPSHOT_WARNING)
         result.warnings = warnings
         return result
 
