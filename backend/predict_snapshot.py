@@ -28,11 +28,18 @@ import pandas as pd
 import pyarrow.dataset as ds
 from pathlib import Path
 
-# ── Project root (backend/ is one level below root) ──────────────
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if __package__:
+    from .artifact_paths import DEFAULT_ARTIFACT_ROOT, artifact_path
+else:  # Preserve evaluation scripts that import this module from backend/.
+    from artifact_paths import DEFAULT_ARTIFACT_ROOT, artifact_path
 
-MODEL_PKL = str(PROJECT_ROOT / "catboost_model.pkl")
-LOOKUPS_DIR = str(PROJECT_ROOT / "cleaned" / "lookups")
+# ── Project root (backend/ is one level below root) ──────────────
+PROJECT_ROOT = DEFAULT_ARTIFACT_ROOT
+
+# Public constants retained for existing scripts; constructors resolve these
+# defaults at call time so environment configuration loaded after import works.
+MODEL_PKL = str(artifact_path("catboost_model.pkl"))
+LOOKUPS_DIR = str(artifact_path("cleaned/lookups"))
 REPLAY_START = "2024-08-11"
 REPLAY_END = "2024-08-30"
 FORECAST_START = "2024-08-31"
@@ -53,13 +60,17 @@ class SnapshotError(RuntimeError):
 class ServingStack:
     """Fresh-load of model + R2 artifacts + schemas."""
 
-    def __init__(self, lookups_dir: str = LOOKUPS_DIR,
-                 model_path: str = MODEL_PKL):
+    def __init__(self, lookups_dir: str | Path | None = None,
+                 model_path: str | Path | None = None):
         t0 = time.perf_counter()
-        self.lookups_dir = lookups_dir
-        with open(f"{lookups_dir}/serving_schema.json") as f:
+        lookups_dir = Path(lookups_dir) if lookups_dir is not None else artifact_path(
+            "cleaned/lookups")
+        model_path = Path(model_path) if model_path is not None else artifact_path(
+            "catboost_model.pkl")
+        self.lookups_dir = str(lookups_dir)
+        with open(lookups_dir / "serving_schema.json") as f:
             self.schema = json.load(f)
-        with open(f"{lookups_dir}/lookup_metadata.json") as f:
+        with open(lookups_dir / "lookup_metadata.json") as f:
             self.meta = json.load(f)
         self.pipeline = joblib.load(model_path)
         est = self.pipeline.steps[-1][1]
@@ -69,11 +80,11 @@ class ServingStack:
             raise SnapshotError("serving_schema.json does not match model.feature_names_")
         self.feature_dtypes = {fr["feature_name"]: fr["dtype"]
                                for fr in self.schema["features"]}
-        self.static = pd.read_parquet(f"{lookups_dir}/static_segment_lookup.parquet")
-        self.fbase = pd.read_parquet(f"{lookups_dir}/forecast_base.parquet")
-        self.fweek = pd.read_parquet(f"{lookups_dir}/forecast_prev_week.parquet")
+        self.static = pd.read_parquet(lookups_dir / "static_segment_lookup.parquet")
+        self.fbase = pd.read_parquet(lookups_dir / "forecast_base.parquet")
+        self.fweek = pd.read_parquet(lookups_dir / "forecast_prev_week.parquet")
         self.clim_density_ds = ds.dataset(
-            f"{lookups_dir}/clim_density.parquet", format="parquet")
+            lookups_dir / "clim_density.parquet", format="parquet")
         self.known_segments = frozenset(self.static["segmentId"].tolist())
         self._replay_ds = None          # opened lazily, ONLY by replay path
         self.replay_ever_opened = False
@@ -83,8 +94,19 @@ class ServingStack:
     def replay_ds(self):
         self.replay_ever_opened = True
         if self._replay_ds is None:
-            self._replay_ds = ds.dataset(
-                f"{self.lookups_dir}/replay_features.parquet", format="parquet")
+            relative_path = "cleaned/lookups/replay_features.parquet"
+            replay_path = Path(self.lookups_dir) / "replay_features.parquet"
+            if not replay_path.is_file():
+                raise SnapshotError(
+                    f"replay mode unavailable: optional artifact '{relative_path}' is missing"
+                )
+            try:
+                self._replay_ds = ds.dataset(replay_path, format="parquet")
+            except Exception as exc:
+                raise SnapshotError(
+                    "replay mode unavailable: could not open optional artifact "
+                    f"'{relative_path}' ({type(exc).__name__})"
+                ) from exc
         return self._replay_ds
 
 

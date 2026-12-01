@@ -1,7 +1,7 @@
 """R7 — A* CORRECTNESS + PERFORMANCE BENCHMARK.
 
-Verifies that A* with haversine heuristic produces identical optimal
-routes to Dijkstra, then benchmarks performance.
+Verifies that graph-derived A* produces optimal routes matching Dijkstra,
+then benchmarks performance.
 
 R7 does NOT change model, graph, weights, or evaluation methodology.
 R7 is optimization-only.
@@ -27,7 +27,7 @@ from backend.route import (
     C0, R_MIN, GraphArtifacts, WeightedEdge,
     build_weighted_adjacency, compute_route_metrics,
     dijkstra, astar, join_snapshot_and_weight, load_graph,
-    _haversine_m, _compute_v_max, _build_haversine_index,
+    _astar_with_diagnostics, _haversine_m, _compute_v_max,
     reconstruct_path,
 )
 from backend.predict_snapshot import predict_snapshot, ServingStack
@@ -45,9 +45,8 @@ def r7_6_toy_graphs():
     print("  R7.6 — TOY GRAPH CORRECTNESS TESTS")
     print("=" * 70)
 
-    # Toy nodes placed so haversine distances are realistic.
-    # All edge weights are proportional to haversine (guaranteeing admissibility).
-    # w(u->v) = haversine(u,v) * R_MIN / v_max * k,  where k >= 1.
+    # Edge weights deliberately do not follow stored distances or geometry.
+    # The heuristic must derive its bound from the weighted adjacency itself.
     nodes = {0: (77.100, 28.600),
              1: (77.130, 28.650),   # far off the 0->3 line
              2: (77.120, 28.615),   # near the 0->3 line
@@ -56,9 +55,11 @@ def r7_6_toy_graphs():
     v_max = 50.0 / 3.6  # 50 km/h
 
     def _make_edge(fn, tn, seg, k=1.0, et="observed"):
-        d = max(_haversine_m(nodes[fn][0], nodes[fn][1],
-                             nodes[tn][0], nodes[tn][1]), 10.0)
-        w = d * R_MIN / v_max * k
+        geometric_distance = _haversine_m(
+            nodes[fn][0], nodes[fn][1], nodes[tn][0], nodes[tn][1]
+        )
+        d = max(geometric_distance * 0.25, 0.01)
+        w = float(k)
         return WeightedEdge(
             edge_key=f"toy_{fn}_{tn}", segment_id=seg, parent_segment_id=seg,
             from_node=fn, to_node=tn, distance_m=d, speedLimit_kmh=50.0,
@@ -72,10 +73,7 @@ def r7_6_toy_graphs():
     scc = {0, 1, 2, 3}
     all_pass = True
 
-    # Test 1: Diamond — path through node 2 is cheaper than through node 1
-    # Node 2 is near the 0->3 line (small total haversine).
-    # Node 1 is far off it (large total haversine).
-    # k=1 for both sides (tight admissibility).
+    # Test 1: Diamond with equal-cost alternatives.
     adj = {0: [_make_edge(0, 1, 1, k=1.0), _make_edge(0, 2, 2, k=1.0)],
            1: [_make_edge(1, 3, 3, k=1.0)],
            2: [_make_edge(2, 3, 4, k=1.0)]}
@@ -177,7 +175,7 @@ def r7_6_toy_graphs():
           f"D={d_cost8:.4f} A*={a_cost8:.4f}")
     all_pass = all_pass and ok8
 
-    # Test 9: Large cost ratio — still admissible since k>=1
+    # Test 9: Large cost ratio remains supported without geometric assumptions.
     adj9 = {0: [_make_edge(0, 1, 26, k=1.0), _make_edge(0, 2, 27, k=100.0)],
             1: [_make_edge(1, 3, 28, k=1.0)],
             2: [_make_edge(2, 3, 29, k=1.0)]}
@@ -254,8 +252,12 @@ def r7_7_real_graph_test(graph, weighted_adj, v_max, n_pairs=2000, seed=42):
 
     dijkstra_times = []
     astar_times = []
-    dijkstra_expanded = []
     astar_expanded = []
+    astar_heap_pushes = []
+    astar_stale_entries = []
+    astar_reopened = []
+    astar_heuristic_times = []
+    astar_search_times = []
 
     results = []
 
@@ -271,7 +273,9 @@ def r7_7_real_graph_test(graph, weighted_adj, v_max, n_pairs=2000, seed=42):
         # A*
         t0 = time.perf_counter()
         try:
-            a_cost, a_path = astar(o, d, weighted_adj, graph.scc_nodes, graph.nodes, v_max)
+            a_cost, a_path, a_diagnostics = _astar_with_diagnostics(
+                o, d, weighted_adj, graph.scc_nodes, graph.nodes, v_max
+            )
             a_time = time.perf_counter() - t0
         except ValueError as e:
             astar_errors += 1
@@ -295,6 +299,12 @@ def r7_7_real_graph_test(graph, weighted_adj, v_max, n_pairs=2000, seed=42):
 
         dijkstra_times.append(d_time)
         astar_times.append(a_time)
+        astar_expanded.append(a_diagnostics.expanded_nodes)
+        astar_heap_pushes.append(a_diagnostics.heap_pushes)
+        astar_stale_entries.append(a_diagnostics.stale_entries)
+        astar_reopened.append(a_diagnostics.reopened_nodes)
+        astar_heuristic_times.append(a_diagnostics.heuristic_seconds)
+        astar_search_times.append(a_diagnostics.search_seconds)
 
         results.append({
             "origin": o, "destination": d,
@@ -303,6 +313,12 @@ def r7_7_real_graph_test(graph, weighted_adj, v_max, n_pairs=2000, seed=42):
             "paths_same": d_node_seq == a_node_seq,
             "dijkstra_time_s": d_time, "astar_time_s": a_time,
             "dijkstra_edges": len(d_path), "astar_edges": len(a_path),
+            "astar_expanded_nodes": a_diagnostics.expanded_nodes,
+            "astar_heap_pushes": a_diagnostics.heap_pushes,
+            "astar_stale_entries": a_diagnostics.stale_entries,
+            "astar_reopened_nodes": a_diagnostics.reopened_nodes,
+            "astar_heuristic_seconds": a_diagnostics.heuristic_seconds,
+            "astar_search_seconds": a_diagnostics.search_seconds,
         })
 
     total_valid = len(results)
@@ -319,6 +335,13 @@ def r7_7_real_graph_test(graph, weighted_adj, v_max, n_pairs=2000, seed=42):
     if astar_times:
         print(f"  A* time:       median={np.median(astar_times)*1000:.2f}ms "
               f"mean={np.mean(astar_times)*1000:.2f}ms")
+        print(f"  A* diagnostics: expanded={np.mean(astar_expanded):.1f}, "
+              f"pushes={np.mean(astar_heap_pushes):.1f}, "
+              f"stale={np.mean(astar_stale_entries):.1f}, "
+              f"reopened={np.mean(astar_reopened):.1f}")
+        print(f"  A* timing: heuristic={np.mean(astar_heuristic_times)*1000:.2f}ms, "
+              f"search={np.mean(astar_search_times)*1000:.2f}ms "
+              f"(exclusive components; per-query wall time includes both)")
 
     all_ok = cost_mismatch == 0 and astar_errors == 0
     if all_ok:
@@ -414,6 +437,11 @@ def r7_10_benchmark(graph, weighted_adj, v_max, n_pairs=3000, seed=42):
 
     d_times = []
     a_times = []
+    alpha_times = []
+    cold_alpha_times = []
+    cached_alpha_times = []
+    astar_search_times = []
+    alpha_cache_hits = 0
 
     for o, d in pairs:
         t0 = time.perf_counter()
@@ -425,10 +453,20 @@ def r7_10_benchmark(graph, weighted_adj, v_max, n_pairs=3000, seed=42):
 
         t0 = time.perf_counter()
         try:
-            astar(o, d, weighted_adj, graph.scc_nodes, graph.nodes, v_max)
+            _a_cost, _a_path, diagnostics = _astar_with_diagnostics(
+                o, d, weighted_adj, graph.scc_nodes, graph.nodes, v_max
+            )
         except ValueError:
             continue
         a_times.append(time.perf_counter() - t0)
+        alpha_ms = diagnostics.alpha_seconds * 1000
+        alpha_times.append(alpha_ms)
+        if diagnostics.alpha_cache_hits:
+            cached_alpha_times.append(alpha_ms)
+        else:
+            cold_alpha_times.append(alpha_ms)
+        astar_search_times.append(diagnostics.search_seconds * 1000)
+        alpha_cache_hits += diagnostics.alpha_cache_hits
 
     d_times = np.array(d_times) * 1000  # ms
     a_times = np.array(a_times) * 1000  # ms
@@ -445,6 +483,11 @@ def r7_10_benchmark(graph, weighted_adj, v_max, n_pairs=3000, seed=42):
 
     print(f"  {'Mean':>12s}  {np.mean(d_times):8.2f}ms  {np.mean(a_times):8.2f}ms  "
           f"{np.mean(d_times)/np.mean(a_times):8.2f}x")
+    print(f"  Alpha calc: median={np.median(alpha_times):.3f}ms "
+          f"mean={np.mean(alpha_times):.3f}ms; cold={np.mean(cold_alpha_times):.2f}ms "
+          f"cached_mean={np.mean(cached_alpha_times):.3f}ms; cache hits={alpha_cache_hits}")
+    print(f"  A* search:  median={np.median(astar_search_times):.2f}ms "
+          f"mean={np.mean(astar_search_times):.2f}ms (excluding alpha and heuristic calls)")
     print(f"  {'Max':>12s}  {np.max(d_times):8.2f}ms  {np.max(a_times):8.2f}ms  "
           f"{np.max(d_times)/np.max(a_times):8.2f}x")
 
@@ -458,6 +501,13 @@ def r7_10_benchmark(graph, weighted_adj, v_max, n_pairs=3000, seed=42):
         "dijkstra_mean_ms": round(float(np.mean(d_times)), 2),
         "astar_median_ms": round(float(np.median(a_times)), 2),
         "astar_mean_ms": round(float(np.mean(a_times)), 2),
+        "alpha_median_ms": round(float(np.median(alpha_times)), 3),
+        "alpha_mean_ms": round(float(np.mean(alpha_times)), 3),
+        "alpha_cold_ms": round(float(np.mean(cold_alpha_times)), 2),
+        "alpha_cached_mean_ms": round(float(np.mean(cached_alpha_times)), 3),
+        "astar_search_median_ms": round(float(np.median(astar_search_times)), 2),
+        "astar_search_mean_ms": round(float(np.mean(astar_search_times)), 2),
+        "alpha_cache_hits": alpha_cache_hits,
         "speedup_median": round(float(np.median(d_times) / np.median(a_times)), 2),
         "speedup_mean": round(float(overall_speedup), 2),
     }
@@ -618,6 +668,9 @@ def r7_17_r6_regression(graph, gt, raw_adj, edge_arrays, dist_wt, v_max, n_per_s
     print("=" * 70)
 
     sys.path.insert(0, _PROJECT_ROOT)
+    backend_dir = os.path.join(_PROJECT_ROOT, "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
     from r5_evaluate import select_od_pairs as r5_select_od, select_timestamps as r5_select_ts
 
     # Use a small fixed sample
@@ -632,11 +685,11 @@ def r7_17_r6_regression(graph, gt, raw_adj, edge_arrays, dist_wt, v_max, n_per_s
 
     for ts in timestamps[:6]:  # Use 6 timestamps for speed
         snap, _ = predict_snapshot(ts["dt"], "replay", stack=stack)
-        cong_wt, cong_ratio = {}, {}
+        cong_wt = {}
         from backend.route import join_snapshot_and_weight
         w_edges = join_snapshot_and_weight(graph, snap)
+        weighted_adj = build_weighted_adjacency(w_edges)
         cong_wt = dict(zip(w_edges["edge_key"], w_edges["weight_seconds"]))
-        cong_ratio = dict(zip(w_edges["edge_key"], w_edges["clipped_ratio"]))
 
         for o, d in od_pairs:
             for method in ["dijkstra", "astar"]:
@@ -647,7 +700,10 @@ def r7_17_r6_regression(graph, gt, raw_adj, edge_arrays, dist_wt, v_max, n_per_s
                         continue
                 else:
                     try:
-                        c_t, c_keys = r5_evaluate_astar_fast(o, d, raw_adj, cong_wt, scc, graph.nodes, v_max)
+                        c_t, path_edges = astar(
+                            o, d, weighted_adj, scc, graph.nodes, v_max
+                        )
+                        c_keys = [edge.edge_key for edge in path_edges]
                     except ValueError:
                         continue
 
@@ -669,16 +725,23 @@ def r7_17_r6_regression(graph, gt, raw_adj, edge_arrays, dist_wt, v_max, n_per_s
     d_res = pd.DataFrame(results["dijkstra"][:n])
     a_res = pd.DataFrame(results["astar"][:n])
 
-    cost_match = (abs(d_res["cost"].values - a_res["cost"].values) < COST_TOL).all()
-    true_match = (abs(d_res["true_time"].values - a_res["true_time"].values) < 0.01).all()
+    cost_diffs = np.abs(
+        d_res["cost"].to_numpy(dtype=np.float64)
+        - a_res["cost"].to_numpy(dtype=np.float64)
+    )
+    true_diffs = np.abs(
+        d_res["true_time"].to_numpy(dtype=np.float64)
+        - a_res["true_time"].to_numpy(dtype=np.float64)
+    )
+    cost_match = bool(np.all(cost_diffs < COST_TOL))
+    true_match = bool(np.all(true_diffs < 0.01))
 
     print(f"  Sample size: {n} trips")
     print(f"  Cost equality: {'PASS' if cost_match else 'FAIL'}")
     print(f"  True time equality: {'PASS' if true_match else 'FAIL'}")
     if not cost_match:
-        diffs = abs(d_res["cost"].values - a_res["cost"].values)
-        print(f"  Max cost diff: {diffs.max():.10f}")
-        print(f"  Mean cost diff: {diffs.mean():.10f}")
+        print(f"  Max cost diff: {cost_diffs.max():.10f}")
+        print(f"  Mean cost diff: {cost_diffs.mean():.10f}")
 
     return cost_match and true_match
 
@@ -721,59 +784,6 @@ def r5_evaluate_dijkstra_fast(start, dest, raw_adj, weight_dict, scc_nodes):
     return dist[dest], path
 
 
-def r5_evaluate_astar_fast(start, dest, raw_adj, weight_dict, scc_nodes, nodes, v_max):
-    """Inline A* for R7.17 regression check."""
-    if start not in scc_nodes or dest not in scc_nodes:
-        raise ValueError("NOT_IN_SCC")
-    if start == dest:
-        return 0.0, []
-    from backend.route import _haversine_m, R_MIN
-    goal = nodes.get(dest, (0, 0))
-    h_cache = {}
-    def _h(n):
-        if n in h_cache:
-            return h_cache[n]
-        if n in nodes:
-            h = _haversine_m(nodes[n][0], nodes[n][1], goal[0], goal[1]) * R_MIN / v_max
-        else:
-            h = 0.0
-        h_cache[n] = h
-        return h
-
-    import heapq
-    dist = {start: 0.0}
-    pred = {}
-    visited = set()
-    cnt = 0
-    heap = [(_h(start), 0.0, cnt, start)]
-    while heap:
-        f, _g_neg, _, u = heapq.heappop(heap)
-        if u in visited:
-            continue
-        visited.add(u)
-        g_u = dist[u]
-        if u == dest:
-            break
-        for v, ek in raw_adj.get(u, []):
-            if v not in scc_nodes:
-                continue
-            nd = g_u + weight_dict.get(ek, float("inf"))
-            if nd < dist.get(v, float("inf")):
-                dist[v] = nd
-                pred[v] = (u, ek)
-                cnt += 1
-                heapq.heappush(heap, (nd + _h(v), -nd, cnt, v))
-    if dest not in pred and dest != start:
-        raise ValueError("UNREACHABLE")
-    path = []
-    cur = dest
-    while cur != start:
-        prev, ek = pred[cur]
-        path.append(ek)
-        cur = prev
-    path.reverse()
-    return dist[dest], path
-
 
 # ═══════════════════════════════════════════════════════════════
 # R7.20 — Save artifacts
@@ -810,11 +820,14 @@ def r7_20_save_artifacts(correctness_results, bench_stats, metric_results):
     # Metadata
     metadata = {
         "r7_version": "1.0",
-        "heuristic": "haversine * R_MIN / v_max_mps",
-        "R_MIN": R_MIN,
+        "heuristic": "alpha * endpoint_haversine_m",
+        "alpha": "min(weight_seconds / endpoint_haversine_m) over traversable SCC edges",
+        "alpha_rounding": "rounded down with math.nextafter",
+        "fallback": "h(node)=0 if endpoint geometry cannot establish a safe bound",
         "v_max_mps": bench_stats.get("v_max_mps", None),
+        "v_max_usage": "validated compatibility argument; not used to scale h",
         "cost_tolerance": COST_TOL,
-        "tie_breaking": "(f_score, -g_score, node_id)",
+        "tie_breaking": "(f_score, -g_score, insertion_sequence, node_id, queued_g_score)",
         "nodes_in_graph": 18916,
         "edges_in_graph": 42700,
         "methodology": "A* replaces Dijkstra in search only; weights, model, graph unchanged",
@@ -839,19 +852,22 @@ def run_r7():
     v_max = _compute_v_max(graph)
     v_max_kmh = v_max * 3.6
     print(f"  v_max = {v_max_kmh:.1f} km/h = {v_max:.4f} m/s")
-    print(f"  R_MIN = {R_MIN}")
-    print(f"  Heuristic: h(n) = haversine(n,goal) * {R_MIN} / {v_max:.4f}")
+    print(f"  R_MIN = {R_MIN} (weighting pipeline lower clip; not used by A*)")
+    print("  Heuristic: alpha * endpoint_haversine(node, goal)")
 
-    # ── R7.3 — Admissibility proof ──
+    # ── R7.3 — Admissibility and consistency proof ──
     print("\n" + "=" * 70)
-    print("  R7.3 — ADMISSIBILITY PROOF")
+    print("  R7.3 — ADMISSIBILITY AND CONSISTENCY PROOF")
     print("=" * 70)
-    print("  For every edge (u,v) with cost c(u,v):")
-    print(f"    c(u,v) = distance * ratio / speed >= distance * R_MIN / v_max")
-    print(f"    haversine(u,goal) <= network_distance(u,goal)  [straight line <= path]")
-    print(f"    => h(u) = haversine * R_MIN / v_max <= actual remaining cost")
-    print("  Heuristic is ADMISSIBLE and CONSISTENT (non-negative edge weights)")
-    print("  Units: distance=meters, speed=m/s, heuristic=seconds")
+    print("  For all traversable weighted directed edges with positive endpoint")
+    print("  displacement delta_e, alpha <= weight_seconds(e) / delta_e.")
+    print("  Therefore each edge cost is at least alpha * delta_e.")
+    print("  By the haversine triangle inequality, any path's geometric edge")
+    print("  distances sum to at least the endpoint distance to the goal.")
+    print("  Thus h(n)=alpha*haversine(n,goal) is admissible and consistent.")
+    print("  Zero-displacement edges satisfy the bound for non-negative weights;")
+    print("  invalid or missing endpoint geometry falls back to h(n)=0.")
+    print("  Units: alpha=seconds/meter, distance=meters, heuristic=seconds")
     print("  C0 NOT used in heuristic (ETA multiplier only)")
 
     # ── R7.6 — Toy graph tests ──
