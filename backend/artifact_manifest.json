@@ -1,0 +1,134 @@
+{
+  "manifest_schema_version": 1,
+  "path_base": "repository root",
+  "runtime_versions": {
+    "python": "3.11.16",
+    "numpy": "2.4.6",
+    "pandas": "3.0.5",
+    "scikit_learn": "1.7.1",
+    "joblib": "1.6.0",
+    "catboost": "1.2.10",
+    "pyarrow": "25.0.1"
+  },
+  "model_format": "joblib-serialized scikit-learn Pipeline (.pkl) with CatBoostRegressor final estimator",
+  "serving_schema": {
+    "path": "cleaned/lookups/serving_schema.json",
+    "version": null,
+    "version_note": "No explicit schema version field is present in the serving schema."
+  },
+  "graph_counts": {
+    "node_count": 18916,
+    "directed_edge_count": 42700,
+    "largest_scc_node_count": 18865
+  },
+  "artifact_totals": {
+    "required_bytes": 955016783,
+    "including_optional_replay_bytes": 1156840933
+  },
+  "artifacts": [
+    {
+      "path": "cleaned/graph/nodes.pkl",
+      "size_bytes": 434918,
+      "sha256": "d002ff9a391d4ebfacf9e9d2724f6801055c85d85a0a4481dac3b06c43b808e5",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Road node identifiers and coordinates loaded by backend.route.load_graph."
+    },
+    {
+      "path": "cleaned/graph/adjacency.pkl",
+      "size_bytes": 1249657,
+      "sha256": "e81f88a54db99d3ac353fd3b68c2cea5b6775b605863d6f0ca91dfe4939aa409",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Directed graph adjacency used by routing, loaded by backend.route.load_graph."
+    },
+    {
+      "path": "cleaned/graph/largest_scc_nodes.pkl",
+      "size_bytes": 56391,
+      "sha256": "18abfb7b81fef02b1b17a68b96ea69eedc97692ad3c8e5fd39f9a2fabd4b64ab",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Largest strongly connected component membership used for route connectivity checks."
+    },
+    {
+      "path": "cleaned/graph/graph_metadata.json",
+      "size_bytes": 1030,
+      "sha256": "72ea40c228db7d3e0086e3fdcd2e7c383e30f4e746b49b25cf8c633809943841",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Graph counts and metadata validated by backend.route.load_graph."
+    },
+    {
+      "path": "cleaned/graph/edges.csv",
+      "size_bytes": 4184711,
+      "sha256": "16e287747f7d431f62efe2447d1143d9b81e211dbb781673a8ac00633ec421f3",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Directed road-edge attributes loaded by backend.route.load_graph."
+    },
+    {
+      "path": "catboost_model.pkl",
+      "size_bytes": 899334309,
+      "sha256": "da47270ac8db2ce8ef3e269f556682ea2e60d04d5362abd74178bbac27666f5c",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Congestion prediction pipeline loaded by backend.predict_snapshot.ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/serving_schema.json",
+      "size_bytes": 7636,
+      "sha256": "29b4182c4031bdeebe563c2ecffe9164723e180504b2c7731734df98295cdb20",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Feature names, order, and dtypes checked against the loaded model."
+    },
+    {
+      "path": "cleaned/lookups/lookup_metadata.json",
+      "size_bytes": 11614,
+      "sha256": "24d53dcbd366ed66fdc64f84dd3f16db0949214923d6f942d449fd2566a4903d",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Forecast lookup metadata and climatology definitions loaded by ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/static_segment_lookup.parquet",
+      "size_bytes": 560014,
+      "sha256": "e4902b1cd98f09931a3b9818cdb60fd98621fcf1442db5fa6ea6b819029e53d3",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Static segment features and known segment identifiers loaded by ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/forecast_base.parquet",
+      "size_bytes": 8731332,
+      "sha256": "672831d296423723435a4e15473b87557addd34182c8d6793773e520e8e5020d",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Base forecast features loaded by ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/forecast_prev_week.parquet",
+      "size_bytes": 15667307,
+      "sha256": "b17e59f09196bdc1502add822bf1c57651bf3dc21684fb1e1668063afe233568",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Previous-week forecast features loaded by ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/clim_density.parquet",
+      "size_bytes": 24777864,
+      "sha256": "bdb3cd8b6e12091e7befad78325d9d90472b60cef442105a50557ba6197f8cad",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Climatological density dataset opened by ServingStack."
+    },
+    {
+      "path": "cleaned/lookups/replay_features.parquet",
+      "size_bytes": 201824150,
+      "sha256": "5c66043f869398f2cb5004ab83b06cb1b2cab910bf9997839ec14a6e22786210",
+      "status": "optional",
+      "required_for": "replay mode",
+      "purpose": "Stored causal feature rows opened lazily for replay predictions; forecast mode does not load this file."
+    }
+  ]
+}
