@@ -223,6 +223,7 @@ body{margin:0;padding:0;overflow-x:hidden}
 }
 .nav-traffic-live{background:#dcfce7;color:#166534;border:1px solid #bbf7d0}
 .nav-traffic-historical{background:#fef3c7;color:#92400e;border:1px solid #fde68a}
+.nav-traffic-mixed{background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe}
 
 /* ═══════════════ Mobile ═══════════════ */
 @media (max-width:600px){

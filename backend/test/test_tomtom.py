@@ -5,12 +5,73 @@ fallback behaviour, and API key security (never exposed in logs or exceptions).
 """
 from __future__ import annotations
 
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
-from backend.tomtom import TomTomClient, FlowSegment, R_MIN, R_MAX
+import backend.tomtom as tomtom_module
+from backend.tomtom import (
+    FlowBatchResult,
+    FlowSegment,
+    RequestRateLimiter,
+    TomTomClient,
+    R_MIN,
+    R_MAX,
+)
+
+
+class _ControlledClock:
+    """Manually advanced monotonic clock for deterministic limiter tests."""
+
+    def __init__(self):
+        self.value = 0.0
+        self.condition = threading.Condition()
+        self.sleep_targets: list[float] = []
+
+    def monotonic(self) -> float:
+        with self.condition:
+            return self.value
+
+    def sleep(self, delay: float) -> None:
+        with self.condition:
+            target = self.value + delay
+            self.sleep_targets.append(target)
+            self.condition.notify_all()
+            assert self.condition.wait_for(
+                lambda: self.value >= target,
+                timeout=3.0,
+            ), "controlled clock was not advanced to the requested time"
+
+    def wait_for_sleepers(self, count: int) -> None:
+        with self.condition:
+            assert self.condition.wait_for(
+                lambda: len(self.sleep_targets) >= count,
+                timeout=3.0,
+            ), "expected limiter waiters did not arrive"
+
+    def advance_to(self, value: float) -> None:
+        with self.condition:
+            assert value >= self.value
+            self.value = value
+            self.condition.notify_all()
+
+
+def _response(status_code: int, data: dict | None = None, headers: dict | None = None):
+    response = MagicMock()
+    response.status_code = status_code
+    response.headers = headers or {}
+    response.json.return_value = data or {
+        "flowSegmentData": {
+            "currentSpeed": 30.0,
+            "freeFlowSpeed": 50.0,
+            "confidence": 0.95,
+            "roadClosure": False,
+        }
+    }
+    return response
 
 
 # ── Fixtures ────────────────────────────────────────────────────
@@ -197,6 +258,42 @@ class TestMissingData:
 
             result = client.get_flow_for_point(28.6139, 77.2090)
             assert result is None
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("currentSpeed", float("nan")),
+            ("currentSpeed", float("inf")),
+            ("currentSpeed", float("-inf")),
+            ("freeFlowSpeed", float("nan")),
+            ("freeFlowSpeed", float("inf")),
+            ("freeFlowSpeed", float("-inf")),
+        ],
+    )
+    def test_non_finite_speeds_are_rejected(self, client, field, value):
+        flow = {
+            "currentSpeed": 30.0,
+            "freeFlowSpeed": 50.0,
+            "confidence": 0.9,
+        }
+        flow[field] = value
+
+        assert client._parse_flow_response({"flowSegmentData": flow}) is None
+
+    def test_non_finite_ratio_is_rejected(self, client):
+        response = {
+            "flowSegmentData": {
+                "currentSpeed": 1e-320,
+                "freeFlowSpeed": 1e308,
+                "confidence": 0.9,
+            }
+        }
+
+        assert client._parse_flow_response(response) is None
+
+    @pytest.mark.parametrize("response", [None, [], {"flowSegmentData": []}])
+    def test_malformed_flow_response_shape_is_rejected(self, client, response):
+        assert client._parse_flow_response(response) is None
 
     def test_invalid_current_speed_negative(self, client):
         response = {
@@ -652,3 +749,299 @@ class TestHistoricalFallback:
             assert 1002 not in result
         finally:
             client_http.get = original_get
+
+
+class TestTomTomReliability:
+    def test_concurrent_requests_respect_shared_rate_limiter(self):
+        clock = _ControlledClock()
+        limiter = RequestRateLimiter(
+            10.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        start_barrier = threading.Barrier(4)
+        acquired_at: list[float] = []
+        acquired_lock = threading.Lock()
+
+        def acquire_slot():
+            start_barrier.wait(timeout=2.0)
+            assert limiter.acquire()
+            with acquired_lock:
+                acquired_at.append(clock.monotonic())
+
+        threads = [threading.Thread(target=acquire_slot) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        start_barrier.wait(timeout=2.0)
+
+        clock.wait_for_sleepers(2)
+        clock.advance_to(0.1)
+        clock.wait_for_sleepers(3)
+        clock.advance_to(0.2)
+        for thread in threads:
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+
+        assert sorted(acquired_at) == pytest.approx([0.0, 0.1, 0.2])
+
+    def test_429_retries_then_succeeds(self):
+        client = TomTomClient(
+            api_key="test-key",
+            requests_per_second=1e12,
+            max_retries=1,
+            retry_base_delay=0,
+            retry_max_delay=0,
+        )
+        http_client = client._get_client()
+        with patch.object(
+            http_client,
+            "get",
+            side_effect=[_response(429), _response(200)],
+        ) as mock_get:
+            result = client.get_flow_for_point(28.61, 77.21)
+
+        assert result is not None
+        assert mock_get.call_count == 2
+        client.close()
+
+    def test_retry_after_defers_retry_until_server_time(self):
+        clock = _ControlledClock()
+        client = TomTomClient(
+            api_key="test-key",
+            requests_per_second=1e12,
+            max_retries=1,
+            batch_timeout=2.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        http_client = client._get_client()
+        request_times: list[float] = []
+        first_request = threading.Event()
+
+        def mock_get(*args, **kwargs):
+            request_times.append(clock.monotonic())
+            if len(request_times) == 1:
+                first_request.set()
+                return _response(429, headers={"Retry-After": "0.5"})
+            return _response(200)
+
+        result: list[FlowSegment | None] = []
+        with patch.object(http_client, "get", side_effect=mock_get):
+            request_thread = threading.Thread(
+                target=lambda: result.append(client.get_flow_for_point(28.61, 77.21))
+            )
+            request_thread.start()
+            assert first_request.wait(timeout=2.0)
+            clock.wait_for_sleepers(1)
+            clock.advance_to(0.5)
+            request_thread.join(timeout=2.0)
+            assert not request_thread.is_alive()
+
+        assert result[0] is not None
+        assert request_times == pytest.approx([0.0, 0.5])
+        client.close()
+
+    def test_429_retry_attempts_are_bounded(self):
+        client = TomTomClient(
+            api_key="test-key",
+            requests_per_second=1e12,
+            max_retries=2,
+            retry_base_delay=0,
+            retry_max_delay=0,
+        )
+        http_client = client._get_client()
+        with patch.object(http_client, "get", return_value=_response(429)) as mock_get:
+            assert client.get_flow_for_point(28.61, 77.21) is None
+
+        assert mock_get.call_count == 3  # initial request plus two retries
+        client.close()
+
+    @pytest.mark.parametrize(
+        "timeout_error",
+        [httpx.ConnectTimeout("connect timeout"), httpx.ReadTimeout("read timeout")],
+        ids=["connection-timeout", "read-timeout"],
+    )
+    def test_connection_and_read_timeouts_are_distinguished(self, timeout_error):
+        client = TomTomClient(api_key="test-key", requests_per_second=1e12)
+        http_client = client._get_client()
+        with patch.object(http_client, "get", side_effect=timeout_error) as mock_get:
+            assert client.get_flow_for_point(28.61, 77.21) is None
+
+        assert mock_get.call_count == 1
+        client.close()
+
+    def test_batch_deadline_returns_without_waiting_for_slow_request(self):
+        clock = _ControlledClock()
+        client = TomTomClient(
+            api_key="test-key",
+            concurrency=1,
+            requests_per_second=1e12,
+            batch_timeout=5.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        http_client = client._get_client()
+        request_started = threading.Event()
+        release_request = threading.Event()
+
+        def slow_get(*args, **kwargs):
+            request_started.set()
+            assert release_request.wait(timeout=3.0)
+            return _response(200)
+
+        results = []
+
+        def expire_batch(futures, timeout=None, return_when=None):
+            assert request_started.wait(timeout=2.0)
+            clock.advance_to(5.0)
+            return set(), set(futures)
+
+        with patch.object(http_client, "get", side_effect=slow_get), patch.object(
+            tomtom_module, "wait", side_effect=expire_batch
+        ):
+            batch_thread = threading.Thread(
+                target=lambda: results.append(
+                    client.get_flow_for_segments_concurrent([1], {1: (1.0, 1.0)})
+                )
+            )
+            batch_thread.start()
+            batch_thread.join(timeout=2.0)
+            assert not batch_thread.is_alive()
+
+        batch = results[0]
+        assert batch == {}
+        assert batch.status == "timed_out"
+        assert batch.deadline_expired is True
+        assert batch.complete is False
+        assert batch.timed_out_count == 1
+        release_request.set()
+        client.close()
+
+    def test_partial_batch_keeps_successful_segments(self):
+        client = TomTomClient(
+            api_key="test-key",
+            concurrency=2,
+            requests_per_second=1e12,
+        )
+        http_client = client._get_client()
+
+        def mock_get(url, **kwargs):
+            point = kwargs["params"]["point"]
+            return _response(200 if point.startswith("1.0,1.0") else 500)
+
+        with patch.object(http_client, "get", side_effect=mock_get):
+            batch = client.get_flow_for_segments_concurrent(
+                [1, 2], {1: (1.0, 1.0), 2: (2.0, 2.0)}
+            )
+
+        assert set(batch) == {1}
+        assert batch.failed_count == 1
+        assert batch.complete is False
+        assert batch.status == "partial"
+        client.close()
+
+    def test_all_failed_batch_is_explicitly_incomplete(self):
+        client = TomTomClient(
+            api_key="test-key",
+            concurrency=2,
+            requests_per_second=1e12,
+        )
+        http_client = client._get_client()
+        with patch.object(http_client, "get", return_value=_response(500)) as mock_get:
+            batch = client.get_flow_for_segments_concurrent(
+                [1, 2], {1: (1.0, 1.0), 2: (2.0, 2.0)}
+            )
+
+        assert batch == {}
+        assert batch.failed_count == 2
+        assert batch.complete is False
+        assert batch.status == "partial"
+        assert mock_get.call_count == 2
+        client.close()
+
+    def test_shutdown_cancels_batch_without_closing_active_transport(self):
+        client = TomTomClient(
+            api_key="test-key",
+            concurrency=1,
+            requests_per_second=1e12,
+            batch_timeout=5.0,
+        )
+        http_client = client._get_client()
+        request_started = threading.Event()
+        release_request = threading.Event()
+        transport_closed = threading.Event()
+        original_close = http_client.close
+
+        def tracked_close():
+            original_close()
+            transport_closed.set()
+
+        http_client.close = tracked_close
+
+        def slow_get(*args, **kwargs):
+            request_started.set()
+            assert release_request.wait(timeout=3.0)
+            return _response(200)
+
+        results = []
+        with patch.object(http_client, "get", side_effect=slow_get):
+            batch_thread = threading.Thread(
+                target=lambda: results.append(
+                    client.get_flow_for_segments_concurrent([1], {1: (1.0, 1.0)})
+                )
+            )
+            batch_thread.start()
+            assert request_started.wait(timeout=2.0)
+
+            client.close()
+            batch_thread.join(timeout=2.0)
+            assert not batch_thread.is_alive()
+            assert results[0].status == "cancelled"
+            assert results[0].cancelled_count == 1
+            assert not transport_closed.is_set()
+
+            release_request.set()
+            assert transport_closed.wait(timeout=2.0)
+
+    def test_simultaneous_batches_share_the_same_limiter(self):
+        clock = _ControlledClock()
+        client = TomTomClient(
+            api_key="test-key",
+            concurrency=2,
+            requests_per_second=10.0,
+            batch_timeout=3.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        http_client = client._get_client()
+        start_barrier = threading.Barrier(3)
+        request_times: list[float] = []
+        request_lock = threading.Lock()
+        results: list[FlowBatchResult | None] = [None, None]
+
+        def mock_get(*args, **kwargs):
+            with request_lock:
+                request_times.append(clock.monotonic())
+            return _response(200)
+
+        def run_batch(index: int):
+            start_barrier.wait(timeout=2.0)
+            segment_id = index + 1
+            results[index] = client.get_flow_for_segments_concurrent(
+                [segment_id], {segment_id: (float(segment_id), float(segment_id))}
+            )
+
+        with patch.object(http_client, "get", side_effect=mock_get):
+            threads = [threading.Thread(target=run_batch, args=(i,)) for i in range(2)]
+            for thread in threads:
+                thread.start()
+            start_barrier.wait(timeout=2.0)
+            clock.wait_for_sleepers(1)
+            clock.advance_to(0.1)
+            for thread in threads:
+                thread.join(timeout=2.0)
+                assert not thread.is_alive()
+
+        assert request_times == pytest.approx([0.0, 0.1])
+        assert all(result is not None and result.complete for result in results)
+        client.close()

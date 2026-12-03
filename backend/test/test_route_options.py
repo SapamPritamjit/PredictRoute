@@ -1,4 +1,4 @@
-"""Tests for multiple route comparison (PLAN-20261128-01).
+"""Tests for multiple route comparison (PLAN-20261129-01).
 
 Synthetic graphs only: no model artifacts, no graph files, no network.
 
@@ -11,6 +11,9 @@ Covers:
   6. API route_options response + legacy field compatibility
   7. Ordered [lat, lon] route coordinate reconstruction
   8. Routing ValueError -> HTTP 400 regression (protects test_api.py)
+  9. Optimization cost units per objective
+  10. Predicted travel time / ETA basis
+  11. Timing field semantics and legacy-field preservation
 """
 from __future__ import annotations
 
@@ -342,15 +345,46 @@ def _patch_api_environment(monkeypatch, graph, snapshot, tomtom=None):
     return api_mod
 
 
-def _api_request(api_mod, dest_lat=28.6000, dest_lon=77.2020):
+def _api_request(
+    api_mod,
+    dest_lat=28.6000,
+    dest_lon=77.2020,
+    origin_lat=28.6000,
+    origin_lon=77.2000,
+):
     return api_mod.RouteRequest(
-        origin_lat=28.6000,
-        origin_lon=77.2000,
+        origin_lat=origin_lat,
+        origin_lon=origin_lon,
         dest_lat=dest_lat,
         dest_lon=dest_lon,
         departure_datetime=DEPARTURE,
         mode=MODE,
     )
+
+
+def _tomtom_stub(results=None, error=None):
+    def fetch(segment_ids, midpoints, max_queries=80):
+        if error is not None:
+            raise error
+        return {} if results is None else results
+
+    return types.SimpleNamespace(available=True, get_flow_for_segments_concurrent=fetch)
+
+
+def _flow_results_for(edges, segment_ids):
+    ratios = {edge.segment_id: edge.clipped_ratio for edge in edges}
+    return {
+        segment_id: types.SimpleNamespace(
+            ratio=ratios[segment_id], road_closure=False,
+        )
+        for segment_id in segment_ids
+    }
+
+
+def _api_data_with_tomtom(monkeypatch, edges, tomtom):
+    graph = _graph(edges)
+    api_mod = _patch_api_environment(monkeypatch, graph, _snapshot(edges), tomtom=tomtom)
+    return api_mod, api_mod.post_route(_api_request(api_mod))
 
 
 class TestApiResponse:
@@ -369,8 +403,10 @@ class TestApiResponse:
 
         required_option_fields = {
             "id", "label", "objective", "distance_km", "eta_minutes",
-            "search_time_seconds", "mean_ratio", "max_ratio", "edge_count",
-            "synthetic_reverse_edges", "optimization_cost", "warnings",
+            "search_time_seconds", "predicted_travel_time_seconds",
+            "mean_ratio", "max_ratio", "edge_count",
+            "synthetic_reverse_edges", "optimization_cost",
+            "optimization_cost_unit", "warnings",
             "route", "route_coordinates",
         }
         for option in options:
@@ -388,6 +424,7 @@ class TestApiResponse:
         assert data["route_coordinates"] == primary["route_coordinates"]
 
         assert data["distance_km"] == pytest.approx(2.0)
+        assert data["search_time_seconds"] == pytest.approx(288.0)
         assert data["eta_minutes"] == pytest.approx(7.68)
         assert data["route_coordinates"] == [
             [28.6000, 77.2000],
@@ -397,10 +434,13 @@ class TestApiResponse:
 
         legacy_fields = {
             "status", "origin", "destination", "distance_km", "eta_minutes",
-            "search_time_seconds", "mean_ratio", "max_ratio",
+            "search_time_seconds", "predicted_travel_time_seconds",
+            "mean_ratio", "max_ratio",
             "synthetic_reverse_edges", "origin_snap_distance_m",
             "destination_snap_distance_m", "destinationSnapFallback",
             "warnings", "route",
+            "timing_dijkstra_seconds", "timing_route_options_seconds",
+            "timing_route_generation_seconds",
         }
         assert legacy_fields <= set(data.keys())
         assert data["warnings"]
@@ -441,29 +481,280 @@ class TestApiResponse:
                 [28.6000, dest_lon],
             )
         assert data["route_coordinates"][-1] == pytest.approx([28.6000, dest_lon])
+        assert data["destination_connector_distance_m"] == pytest.approx(
+            data["destination_snap_distance_m"]
+        )
+        assert data["origin_connector_distance_m"] == pytest.approx(0.0)
+        assert data["graph_routed_distance_km"] == pytest.approx(data["distance_km"])
+        assert data["total_displayed_distance_m"] == pytest.approx(
+            data["graph_routed_distance_m"]
+            + data["origin_connector_distance_m"]
+            + data["destination_connector_distance_m"]
+        )
+        assert data["total_displayed_distance_km"] == pytest.approx(
+            data["total_displayed_distance_m"] / 1000.0
+        )
+        assert data["distance_km_basis"] == "graph_routed_edges_only"
+        assert data["total_displayed_distance_basis"] == (
+            "graph_edge_distance_plus_straight_line_endpoint_connectors"
+        )
+        assert data["connector_travel_time_estimate_seconds"] is None
+        assert data["eta_includes_connectors"] is False
+        assert data["predicted_travel_time_seconds"] == pytest.approx(
+            data["graph_travel_time_estimate_seconds"]
+        )
 
-    def test_live_traffic_warning_applied_to_every_option(self, monkeypatch):
+        baseline = api_mod.post_route(_api_request(api_mod))
+        for option, baseline_option in zip(data["route_options"], baseline["route_options"]):
+            assert option["graph_routed_distance_km"] == pytest.approx(
+                baseline_option["graph_routed_distance_km"]
+            )
+            assert option["eta_minutes"] == pytest.approx(baseline_option["eta_minutes"])
+            assert option["optimization_cost"] == pytest.approx(
+                baseline_option["optimization_cost"]
+            )
+            assert option["optimization_cost_includes_connectors"] is False
+            assert option["destination_connector_distance_m"] == pytest.approx(
+                data["destination_connector_distance_m"]
+            )
+            assert option["total_displayed_distance_m"] == pytest.approx(
+                option["graph_routed_distance_m"]
+                + option["origin_connector_distance_m"]
+                + option["destination_connector_distance_m"]
+            )
+            assert option["connector_travel_time_estimate_seconds"] is None
+
+    def test_normal_snap_and_zero_length_connectors(self, monkeypatch):
         edges = _three_path_edges()
         graph = _graph(edges)
-        flow = types.SimpleNamespace(ratio=2.0, road_closure=False)
-        tomtom = types.SimpleNamespace(
-            available=True,
-            get_flow_for_segments_concurrent=(
-                lambda segment_ids, midpoints, max_queries=80: {101: flow}
-            ),
-        )
-        api_mod = _patch_api_environment(
-            monkeypatch, graph, _snapshot(edges), tomtom=tomtom,
-        )
+        api_mod = _patch_api_environment(monkeypatch, graph, _snapshot(edges))
 
         data = api_mod.post_route(_api_request(api_mod))
 
-        assert data["trafficSource"] == "tomtom_live"
+        assert data["destinationSnapFallback"] is False
+        assert data["originSnapFallback"] is False
+        assert data["origin_connector_distance_m"] == pytest.approx(0.0)
+        assert data["destination_connector_distance_m"] == pytest.approx(0.0)
+        assert data["geometry_connectors"] == []
+        assert data["total_displayed_distance_m"] == pytest.approx(
+            data["graph_routed_distance_m"]
+        )
+        assert data["route_coordinates"] == [
+            [28.6000, 77.2000],
+            [28.6000, 77.2010],
+            [28.6000, 77.2020],
+        ]
+
+    def test_origin_connector_is_explicit_and_included_in_total(self, monkeypatch):
+        edges = _three_path_edges()
+        graph = _graph(edges)
+        api_mod = _patch_api_environment(monkeypatch, graph, _snapshot(edges))
+
+        # 77.1997 is inside the normal snap radius and nearest to graph node 0.
+        data = api_mod.post_route(_api_request(api_mod, origin_lon=77.1997))
+
+        assert data["origin"]["actual_longitude"] == pytest.approx(77.1997)
+        assert data["origin"]["longitude"] == pytest.approx(77.2000)
+        assert data["origin_connector_distance_m"] == pytest.approx(
+            data["origin_snap_distance_m"]
+        )
+        assert data["origin_connector_distance_m"] > 0
+        assert data["destination_connector_distance_m"] == pytest.approx(0.0)
+        assert data["geometry_connectors"][0]["endpoint"] == "origin"
+        assert data["geometry_connectors"][0]["road_routed"] is False
+        assert data["geometry_connectors"][0]["travel_time_estimate_seconds"] is None
+        assert data["route_coordinates"][0] == pytest.approx([28.6000, 77.1997])
+        assert data["route_coordinates"][1] == pytest.approx([28.6000, 77.2000])
+        assert data["total_displayed_distance_m"] == pytest.approx(
+            data["graph_routed_distance_m"] + data["origin_connector_distance_m"]
+        )
+
+    def test_unrelated_tomtom_result_does_not_label_routes_live(self, monkeypatch):
+        edges = _three_path_edges() + [
+            _make_edge("e40", 999, 4, 0, 1000.0, 50.0, 1.5),
+        ]
+        results = _flow_results_for(edges, {999})
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(results),
+        )
+
+        assert data["trafficSegmentsMatched"] == 1
+        assert data["trafficSource"] == "historical_fallback"
+        assert data["trafficDataAvailable"] is False
+        assert data["trafficCoverageStatus"] == "none"
+        assert data["trafficRouteSegmentsWithLiveOverrides"] == 0
+        assert all(o["traffic_coverage_status"] == "none" for o in data["route_options"])
+        assert all(o["traffic_source"] == "historical_fallback" for o in data["route_options"])
+
+    def test_all_route_segments_can_have_full_live_coverage(self, monkeypatch):
+        edges = _three_path_edges()
+        results = _flow_results_for(edges, {edge.segment_id for edge in edges})
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(results),
+        )
+
         assert len(data["route_options"]) == 3
+        assert data["trafficSource"] == "tomtom_live"
+        assert data["trafficCoverageStatus"] == "full"
+        assert data["trafficCoveragePercent"] == pytest.approx(100.0)
+        assert data["historicalPredictionFallbackUsed"] is False
         for option in data["route_options"]:
-            live = [w for w in option["warnings"] if "Live TomTom traffic" in w]
-            assert len(live) == 1
-        assert any("Live TomTom traffic" in w for w in data["warnings"])
+            assert option["traffic_coverage_status"] == "full"
+            assert option["traffic_source"] == "tomtom_live"
+            assert option["traffic_segments_total"] == 2
+            assert option["traffic_segments_with_live_overrides"] == 2
+            assert option["traffic_coverage_percent"] == pytest.approx(100.0)
+            assert option["historical_prediction_fallback_used"] is False
+
+    def test_alternatives_report_full_partial_and_no_coverage(self, monkeypatch):
+        edges = _three_path_edges()
+        results = _flow_results_for(edges, {101, 102, 201})
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(results),
+        )
+
+        options = {option["id"]: option for option in data["route_options"]}
+        assert options["fastest"]["traffic_coverage_status"] == "full"
+        assert options["fastest"]["traffic_source"] == "tomtom_live"
+        assert options["fastest"]["traffic_coverage_percent"] == pytest.approx(100.0)
+
+        assert options["shortest"]["traffic_coverage_status"] == "partial"
+        assert options["shortest"]["traffic_source"] == "mixed"
+        assert options["shortest"]["traffic_segments_total"] == 2
+        assert options["shortest"]["traffic_segments_with_live_overrides"] == 1
+        assert options["shortest"]["traffic_coverage_percent"] == pytest.approx(50.0)
+        assert options["shortest"]["historical_prediction_fallback_used"] is True
+
+        assert options["least_congested"]["traffic_coverage_status"] == "none"
+        assert options["least_congested"]["traffic_source"] == "historical_fallback"
+        assert options["least_congested"]["historical_prediction_fallback_used"] is True
+
+    def test_partial_primary_route_is_classified_as_mixed(self, monkeypatch):
+        edges = _three_path_edges()
+        results = _flow_results_for(edges, {101})
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(results),
+        )
+
+        assert data["trafficSource"] == "mixed"
+        assert data["trafficDataAvailable"] is True
+        assert data["trafficCoverageStatus"] == "partial"
+        assert data["trafficRouteSegmentsTotal"] == 2
+        assert data["trafficRouteSegmentsWithLiveOverrides"] == 1
+        assert data["trafficCoveragePercent"] == pytest.approx(50.0)
+        assert data["historicalPredictionFallbackUsed"] is True
+        assert any("Partial TomTom traffic" in warning for warning in data["warnings"])
+
+    def test_no_live_results_uses_historical_fallback(self, monkeypatch):
+        edges = _three_path_edges()
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub({}),
+        )
+
+        assert data["trafficSource"] == "historical_fallback"
+        assert data["trafficDataAvailable"] is False
+        assert data["trafficCoverageStatus"] == "none"
+        assert data["trafficSegmentsMatched"] == 0
+        assert data["historicalPredictionFallbackUsed"] is True
+        assert data["trafficQueryStatus"] == "unknown"
+        assert data["trafficQueryComplete"] is None
+
+    def test_incomplete_batch_metadata_is_exposed_with_historical_fallback(self, monkeypatch):
+        from backend.tomtom import FlowBatchResult
+
+        edges = _three_path_edges()
+        failed_batch = FlowBatchResult(
+            {},
+            requested_count=2,
+            failed_count=2,
+            attempted=True,
+        )
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(failed_batch),
+        )
+
+        assert data["trafficSource"] == "historical_fallback"
+        assert data["trafficQueryStatus"] == "partial"
+        assert data["trafficQueryComplete"] is False
+        assert data["trafficQueryFailedSegments"] == 2
+        assert data["trafficQueryRequestedSegments"] == 2
+        assert data["trafficQuerySucceededSegments"] == 0
+
+    def test_malformed_tomtom_results_are_not_applied(self, monkeypatch):
+        edges = _three_path_edges()
+        results = {
+            101: types.SimpleNamespace(ratio=float("nan"), road_closure=False),
+            102: types.SimpleNamespace(ratio=float("inf"), road_closure=False),
+            201: types.SimpleNamespace(),
+            202: "malformed flow result",
+        }
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(results),
+        )
+
+        assert data["trafficSegmentsMatched"] == 0
+        assert data["trafficSource"] == "historical_fallback"
+        assert all(o["traffic_coverage_status"] == "none" for o in data["route_options"])
+        expected_ratios = {edge.segment_id: edge.clipped_ratio for edge in edges}
+        for option in data["route_options"]:
+            for edge in option["route"]:
+                assert edge["ratio"] == pytest.approx(
+                    expected_ratios[edge["segmentId"]]
+                )
+
+    @pytest.mark.parametrize(
+        "error", [TimeoutError("batch timeout"), RuntimeError("TomTom unavailable")],
+        ids=["timeout", "failure"],
+    )
+    def test_tomtom_timeout_or_failure_falls_back(self, monkeypatch, error):
+        edges = _three_path_edges()
+        _api_mod, data = _api_data_with_tomtom(
+            monkeypatch, edges, _tomtom_stub(error=error),
+        )
+
+        assert data["status"] == "success"
+        assert data["trafficSource"] == "historical_fallback"
+        assert data["trafficSegmentsMatched"] == 0
+        assert data["trafficCoverageStatus"] == "none"
+        assert data["historicalPredictionFallbackUsed"] is True
+
+    def test_all_route_options_share_the_same_weighted_snapshot(self, monkeypatch):
+        import backend.route as route_mod
+
+        edges = _three_path_edges()
+        results = _flow_results_for(edges, {edge.segment_id for edge in edges})
+        api_mod = _patch_api_environment(
+            monkeypatch, _graph(edges), _snapshot(edges), _tomtom_stub(results),
+        )
+        original_dijkstra = route_mod.dijkstra
+        weighted_snapshots = []
+
+        def track_dijkstra(start_node, dest_node, weighted_adj, scc_nodes, cost_fn=None):
+            weighted_snapshots.append(weighted_adj)
+            return original_dijkstra(
+                start_node, dest_node, weighted_adj, scc_nodes, cost_fn=cost_fn,
+            )
+
+        monkeypatch.setattr(route_mod, "dijkstra", track_dijkstra)
+        data = api_mod.post_route(_api_request(api_mod))
+
+        assert len(weighted_snapshots) == 3
+        assert all(snapshot is weighted_snapshots[0] for snapshot in weighted_snapshots)
+        assert all(option["traffic_coverage_status"] == "full" for option in data["route_options"])
+
+    def test_synthetic_reverse_coverage_uses_parent_segment_id(self):
+        import backend.api as api_mod
+
+        option = types.SimpleNamespace(path=[{
+            "segmentId": 999,
+            "parent_segment_id": 101,
+            "edge_type": "synthetic_reverse",
+        }])
+        coverage = api_mod._route_traffic_coverage(option, {101})
+
+        assert coverage["traffic_segments_total"] == 1
+        assert coverage["traffic_segments_with_live_overrides"] == 1
+        assert coverage["traffic_coverage_status"] == "full"
 
     def test_api_dedupes_identical_objectives(self, monkeypatch):
         edges = [
@@ -478,3 +769,188 @@ class TestApiResponse:
         assert [o["id"] for o in data["route_options"]] == ["fastest"]
         assert data["distance_km"] == pytest.approx(2.0)
         assert data["route_options"][0]["distance_km"] == pytest.approx(2.0)
+
+
+# ── 8. Optimization cost units ──────────────────────────────────
+def _expected_least_congested_cost(path: list[dict]) -> float:
+    total = 0.0
+    for edge in path:
+        free_flow_seconds = edge["distance_m"] / (edge["speedLimit_kmh"] / 3.6)
+        total += free_flow_seconds * (max(edge["ratio"] - 1.0, 0.0) + 0.001)
+    return total
+
+
+def _api_data_for(monkeypatch, edges):
+    graph = _graph(edges)
+    api_mod = _patch_api_environment(monkeypatch, graph, _snapshot(edges))
+    return api_mod.post_route(_api_request(api_mod))
+
+
+class TestOptimizationCostUnits:
+    def test_exact_unit_mapping(self, three_path_graph):
+        graph, adj = three_path_graph
+        options = generate_route_options(0, 4, graph, adj, DEPARTURE, MODE)
+
+        assert [(o.option_id, o.optimization_cost_unit) for o in options] == [
+            ("fastest", "seconds"),
+            ("shortest", "meters"),
+            ("least_congested", "excess_delay_seconds"),
+        ]
+
+    def test_unit_matches_cost_magnitude(self, three_path_graph):
+        graph, adj = three_path_graph
+        fastest, shortest, least = generate_route_options(
+            0, 4, graph, adj, DEPARTURE, MODE,
+        )
+
+        assert fastest.optimization_cost_unit == "seconds"
+        assert fastest.optimization_cost == pytest.approx(
+            sum(e["weight_seconds"] for e in fastest.path)
+        )
+        assert shortest.optimization_cost_unit == "meters"
+        assert shortest.optimization_cost == pytest.approx(
+            sum(e["distance_m"] for e in shortest.path)
+        )
+        assert least.optimization_cost_unit == "excess_delay_seconds"
+        assert least.optimization_cost == pytest.approx(
+            _expected_least_congested_cost(least.path)
+        )
+
+    def test_api_exposes_all_three_units(self, monkeypatch):
+        data = _api_data_for(monkeypatch, _three_path_edges())
+        units = [o["optimization_cost_unit"] for o in data["route_options"]]
+
+        assert units == ["seconds", "meters", "excess_delay_seconds"]
+        assert all(isinstance(unit, str) and unit for unit in units)
+
+
+# ── 9. Predicted travel time (ETA basis) ────────────────────────
+class TestPredictedTravelTime:
+    def test_matches_sum_of_weight_seconds(self, three_path_graph):
+        graph, adj = three_path_graph
+        options = generate_route_options(0, 4, graph, adj, DEPARTURE, MODE)
+
+        for option in options:
+            assert option.predicted_travel_time_seconds == pytest.approx(
+                sum(e["weight_seconds"] for e in option.path)
+            )
+
+    def test_expected_values(self, three_path_graph):
+        graph, adj = three_path_graph
+        options = generate_route_options(0, 4, graph, adj, DEPARTURE, MODE)
+
+        assert [o.predicted_travel_time_seconds for o in options] == pytest.approx(
+            [288.0, 345.6, 720.0]
+        )
+
+    def test_drives_reported_eta(self, three_path_graph):
+        graph, adj = three_path_graph
+        options = generate_route_options(0, 4, graph, adj, DEPARTURE, MODE)
+
+        for option in options:
+            assert option.reported_eta_minutes == pytest.approx(
+                option.predicted_travel_time_seconds * C0 / 60.0
+            )
+
+    def test_legacy_search_time_matches(self, three_path_graph):
+        graph, adj = three_path_graph
+        options = generate_route_options(0, 4, graph, adj, DEPARTURE, MODE)
+
+        for option in options:
+            assert option.search_time_seconds == pytest.approx(
+                option.predicted_travel_time_seconds
+            )
+        assert [o.search_time_seconds for o in options] == pytest.approx(
+            [288.0, 345.6, 720.0]
+        )
+
+    def test_top_level_mirrors_primary(self, monkeypatch):
+        data = _api_data_for(monkeypatch, _three_path_edges())
+        primary = data["route_options"][0]
+
+        assert data["predicted_travel_time_seconds"] == pytest.approx(
+            primary["predicted_travel_time_seconds"]
+        )
+        assert data["predicted_travel_time_seconds"] == pytest.approx(288.0)
+        assert data["eta_minutes"] == pytest.approx(
+            data["predicted_travel_time_seconds"] * C0 / 60.0
+        )
+        assert data["eta_minutes"] == pytest.approx(7.68)
+
+
+# ── 10. Alternative counts ──────────────────────────────────────
+class TestAlternativeCounts:
+    def test_single_option_graph(self, monkeypatch):
+        edges = [
+            _make_edge("e01", 101, 0, 1, 1000.0, 50.0, 1.5),
+            _make_edge("e14", 102, 1, 4, 1000.0, 50.0, 1.5),
+        ]
+        data = _api_data_for(monkeypatch, edges)
+
+        assert len(data["route_options"]) == 1
+        option = data["route_options"][0]
+        assert option["predicted_travel_time_seconds"] > 0
+        assert option["optimization_cost_unit"] == "seconds"
+        assert data["predicted_travel_time_seconds"] == pytest.approx(
+            option["predicted_travel_time_seconds"]
+        )
+
+    def test_two_option_graph(self, monkeypatch):
+        edges = [
+            e for e in _three_path_edges()
+            if e.edge_key not in {"e02", "e24"}
+        ]
+        data = _api_data_for(monkeypatch, edges)
+
+        assert [o["id"] for o in data["route_options"]] == [
+            "fastest", "least_congested",
+        ]
+        for option in data["route_options"]:
+            assert option["predicted_travel_time_seconds"] > 0
+        assert [o["optimization_cost_unit"] for o in data["route_options"]] == [
+            "seconds", "excess_delay_seconds",
+        ]
+        assert data["predicted_travel_time_seconds"] == pytest.approx(
+            data["route_options"][0]["predicted_travel_time_seconds"]
+        )
+
+    def test_three_option_graph(self, monkeypatch):
+        data = _api_data_for(monkeypatch, _three_path_edges())
+
+        assert len(data["route_options"]) == 3
+        for option in data["route_options"]:
+            assert option["predicted_travel_time_seconds"] > 0
+            assert option["optimization_cost_unit"]
+        assert data["predicted_travel_time_seconds"] == pytest.approx(
+            data["route_options"][0]["predicted_travel_time_seconds"]
+        )
+
+
+# ── 11. Timing fields ───────────────────────────────────────────
+class TestTimingFields:
+    def test_legacy_timing_keys_agree(self, monkeypatch):
+        data = _api_data_for(monkeypatch, _three_path_edges())
+
+        dijkstra_seconds = data["timing_dijkstra_seconds"]
+        route_options_seconds = data["timing_route_options_seconds"]
+        generation_seconds = data["timing_route_generation_seconds"]
+
+        assert dijkstra_seconds >= 0
+        assert route_options_seconds >= 0
+        assert generation_seconds >= 0
+        assert route_options_seconds == dijkstra_seconds
+        assert generation_seconds == dijkstra_seconds
+
+    def test_timed_block_spans_all_objectives(self, monkeypatch):
+        edges = _three_path_edges()
+        graph = _graph(edges)
+        api_mod = _patch_api_environment(monkeypatch, graph, _snapshot(edges))
+
+        with patch("backend.route.dijkstra", side_effect=dijkstra) as spy:
+            data = api_mod.post_route(_api_request(api_mod))
+
+        assert spy.call_count == 3
+        assert len(data["route_options"]) == 3
+        # Milliseconds versus a 288 s route: the timed block cannot be the
+        # search time itself.
+        assert data["timing_route_generation_seconds"] < data["search_time_seconds"]

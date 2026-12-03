@@ -607,6 +607,8 @@
     var trafficSource = data.trafficSource || "historical_fallback";
     if (trafficSource === "tomtom_live") {
       h += '<div class="nav-traffic-badge nav-traffic-live">Live traffic data</div>';
+    } else if (trafficSource === "mixed") {
+      h += '<div class="nav-traffic-badge nav-traffic-mixed">Mixed live and historical traffic data</div>';
     } else {
       h += '<div class="nav-traffic-badge nav-traffic-historical">Historical traffic data</div>';
     }
