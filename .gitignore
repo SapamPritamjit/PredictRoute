@@ -24,3 +24,5 @@ lgb_model.pkl
 xgb_model.pkl
 ensemble_recipe.json
 catboost_model.pkl
+# Local public-client configuration (do not commit deployment keys)
+/frontend/runtime-config.js

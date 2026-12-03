@@ -3,6 +3,8 @@
 (function () {
   "use strict";
 
+  var UiState = window.PredictRouteUiState;
+
   // ── Leaflet marker icon helper ─────────────────────────────
   function makeIcon(color) {
     var size = 28;
@@ -46,11 +48,105 @@
   var btnBack = $("#btn-back");
   var navBottomCard = $("#nav-bottom-card");
   var gpsStatusEl = $("#gps-status");
+  var mapLayerMessage = $("#map-layer-message");
+  var mapLayerStreetButton = $("#map-layer-street");
+  var mapLayerSatelliteButton = $("#map-layer-satellite");
+  var placeDetailsPanel = $("#place-details-panel");
+  var placeDetailsContent = $("#place-details-content");
+  var closePlaceDetailsButton = $("#close-place-details");
+  var placeDetailsDirectionsButton = $("#place-details-directions");
 
   // ── Leaflet nav map (deferred init) ──────────────────────────
   var navMap = null;
   var navRouteLayer = null;
   var navMapInitialized = false;
+  var streetTileLayer = null;
+  var satelliteTileLayer = null;
+  var satelliteTilesLoaded = false;
+  var activeMapLayer = "street";
+  var esriApiKey = window.PREDICTROUTE_CONFIG && typeof window.PREDICTROUTE_CONFIG.arcgisApiKey === "string"
+    ? window.PREDICTROUTE_CONFIG.arcgisApiKey.trim()
+    : "";
+
+  function updateMapLayerControls(message) {
+    if (mapLayerStreetButton) {
+      mapLayerStreetButton.classList.toggle("is-active", activeMapLayer === "street");
+      mapLayerStreetButton.setAttribute("aria-pressed", activeMapLayer === "street" ? "true" : "false");
+    }
+    if (mapLayerSatelliteButton) {
+      mapLayerSatelliteButton.classList.toggle("is-active", activeMapLayer === "satellite");
+      mapLayerSatelliteButton.setAttribute("aria-pressed", activeMapLayer === "satellite" ? "true" : "false");
+    }
+    if (mapLayerMessage) {
+      if (message) {
+        mapLayerMessage.textContent = message;
+        mapLayerMessage.classList.remove("hidden");
+      } else {
+        mapLayerMessage.textContent = "";
+        mapLayerMessage.classList.add("hidden");
+      }
+    }
+  }
+
+  function fallBackToStreet(message) {
+    if (satelliteTileLayer && navMap && navMap.hasLayer(satelliteTileLayer)) {
+      navMap.removeLayer(satelliteTileLayer);
+    }
+    satelliteTileLayer = null;
+    satelliteTilesLoaded = false;
+    if (streetTileLayer && navMap && !navMap.hasLayer(streetTileLayer)) {
+      streetTileLayer.addTo(navMap);
+    }
+    activeMapLayer = "street";
+    updateMapLayerControls(message);
+  }
+
+  function selectMapLayer(requested) {
+    var result = UiState.resolveMapLayer(requested, Boolean(esriApiKey), activeMapLayer);
+    if (result.message) {
+      activeMapLayer = result.activeLayer;
+      updateMapLayerControls(result.message);
+      return;
+    }
+
+    if (requested !== "satellite") {
+      if (satelliteTileLayer && navMap.hasLayer(satelliteTileLayer)) {
+        navMap.removeLayer(satelliteTileLayer);
+      }
+      if (streetTileLayer && !navMap.hasLayer(streetTileLayer)) {
+        streetTileLayer.addTo(navMap);
+      }
+      activeMapLayer = "street";
+      updateMapLayerControls("");
+      return;
+    }
+
+    if (!window.L.esri || !window.L.esri.Vector || typeof window.L.esri.Vector.vectorBasemapLayer !== "function") {
+      fallBackToStreet("Satellite imagery could not load because the Esri Leaflet Vector plugin is unavailable. Street remains active.");
+      return;
+    }
+
+    activeMapLayer = "satellite";
+    updateMapLayerControls("");
+    if (!satelliteTileLayer) {
+      satelliteTilesLoaded = false;
+      satelliteTileLayer = L.esri.Vector.vectorBasemapLayer("arcgis/imagery", { token: esriApiKey });
+      satelliteTileLayer.on("load", function () {
+        satelliteTilesLoaded = true;
+        if (activeMapLayer === "satellite" && streetTileLayer && navMap.hasLayer(streetTileLayer)) {
+          navMap.removeLayer(streetTileLayer);
+        }
+      });
+      var handleSatelliteError = function () {
+        if (activeMapLayer === "satellite" && !satelliteTilesLoaded) {
+          fallBackToStreet("Esri imagery was rejected or unavailable. Check the public key, referrer restrictions, and basemap privilege. Street remains active.");
+        }
+      };
+      satelliteTileLayer.on("tileerror", handleSatelliteError);
+      satelliteTileLayer.on("error", handleSatelliteError);
+    }
+    satelliteTileLayer.addTo(navMap);
+  }
 
   function initNavMap() {
     if (navMapInitialized) {
@@ -61,14 +157,19 @@
       zoomControl: true,
       attributionControl: true
     }).setView([28.6139, 77.2090], 12);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    streetTileLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a>",
       maxZoom: 19
     }).addTo(navMap);
+    activeMapLayer = "street";
+    updateMapLayerControls("");
     navRouteLayer = L.layerGroup().addTo(navMap);
     navMap.on("dragstart", function () { gpsFollowing = false; });
     navMapInitialized = true;
   }
+
+  mapLayerStreetButton.addEventListener("click", function () { selectMapLayer("street"); });
+  mapLayerSatelliteButton.addEventListener("click", function () { selectMapLayer("satellite"); });
 
   // ── State ────────────────────────────────────────────────────
   var origin = null;
@@ -76,6 +177,8 @@
   var destination = null;
   var searchTimeout = null;
   var lastRouteData = null;
+  var routeRequestId = 0;
+  var placeDetails = UiState.createPlaceDetailsState(handlePlaceDirections);
 
   // ── Route comparison state ───────────────────────────────────
   var navRouteOptions = [];
@@ -233,6 +336,7 @@
   }
 
   function setOrigin(lat, lon, label, type) {
+    if (!origin || origin.lat !== lat || origin.lon !== lon) invalidateRoute();
     origin = { lat: lat, lon: lon, label: label };
     originType = type || "REAL";
     var display = label;
@@ -243,11 +347,81 @@
     btnRoute.disabled = !(origin && destination);
   }
 
+  function invalidateRoute() {
+    routeRequestId += 1;
+    lastRouteData = null;
+    navRouteOptions = [];
+    selectedRouteId = null;
+    navRoutePolylines = {};
+    if (navRouteLayer) clearNavMap();
+    if (navBottomCard) navBottomCard.innerHTML = "";
+    if (btnRoute) {
+      btnRoute.disabled = !(origin && destination);
+      btnRoute.textContent = "Find Route";
+    }
+    if (routeStatus) hideStatus(routeStatus);
+  }
+
   function setDestination(lat, lon, label, displayName) {
+    if (!destination || destination.lat !== lat || destination.lon !== lon) invalidateRoute();
     destination = { lat: lat, lon: lon, label: label, displayName: displayName };
     summaryDest.textContent = label;
     btnRoute.disabled = !(origin && destination);
   }
+
+  function placeDetailField(label, value) {
+    return "<div class=\"place-details-field\"><span class=\"place-details-label\">" +
+      escHtml(label) + "</span><div class=\"place-details-value\">" + escHtml(value) + "</div></div>";
+  }
+
+  function openPlaceDetails(place) {
+    if (!placeDetails.open(place)) return;
+    var html = "<div class=\"place-photo-placeholder\" role=\"img\" aria-label=\"" +
+      escHtml(placeDetails.getPhotoMessage()) + "\">" + escHtml(placeDetails.getPhotoMessage()) + "</div>";
+    html += "<div class=\"place-details-name\">" + escHtml(place.name || "Unnamed") + "</div>";
+    if (place.place_type) {
+      html += "<div class=\"place-details-category\">" + escHtml(place.place_type) + "</div>";
+    }
+    html += "<div class=\"place-details-fields\">";
+    if (place.display_name) html += placeDetailField("Address / location", place.display_name);
+    if (place.osm_type) html += placeDetailField("OpenStreetMap object type", place.osm_type);
+    html += "</div><p class=\"place-details-source\">Place details are limited to fields returned by Photon search.</p>";
+    placeDetailsContent.innerHTML = html;
+    placeDetailsPanel.classList.remove("hidden");
+  }
+
+  function showPlacePreview(place) {
+    if (!place || !navMap || lastRouteData) return;
+    if (navRouteLayer) navRouteLayer.clearLayers();
+    navRoutePolylines = {};
+    navRouteOptions = [];
+    selectedRouteId = null;
+    var marker = L.marker([place.latitude, place.longitude], { icon: DEST_ICON }).addTo(navRouteLayer);
+    marker.on("click", function () { openPlaceDetails(place); });
+    navMap.setView([place.latitude, place.longitude], 15);
+    navBottomCard.innerHTML = "<div class=\"nav-place-hint\">Choose Directions to plan a route to this place.</div>";
+    setTimeout(function () { if (navMap) navMap.invalidateSize(); }, 150);
+  }
+
+  function handlePlaceDirections(target) {
+    if (!target) return;
+    setDestination(target.latitude, target.longitude, target.name, target.displayName);
+    if (!origin) {
+      showPlanning();
+      showStatus(originStatus, "Set an origin before requesting directions. Your selected place remains the destination.", "info");
+      return;
+    }
+    showPlanning();
+    btnRoute.click();
+  }
+
+  closePlaceDetailsButton.addEventListener("click", function () {
+    placeDetails.close();
+    placeDetailsPanel.classList.add("hidden");
+  });
+  placeDetailsDirectionsButton.addEventListener("click", function () {
+    placeDetails.directions();
+  });
 
   // ── Draw routes on nav map ───────────────────────────────────
   function clearNavMap() {
@@ -393,9 +567,13 @@
       .bindPopup('<div class="popup-label">Origin</div><div class="popup-name">' + escHtml(originName) + '</div>')
       .addTo(navRouteLayer);
 
-    L.marker([dLat, dLon], { icon: DEST_ICON })
-      .bindPopup('<div class="popup-label">Destination</div><div class="popup-name">' + escHtml(destName) + '</div>')
+    var routeDestinationMarker = L.marker([dLat, dLon], { icon: DEST_ICON })
+      .bindPopup("<div class=\"popup-label\">Destination</div><div class=\"popup-name\">" + escHtml(destName) + "</div>")
       .addTo(navRouteLayer);
+    routeDestinationMarker.on("click", function () {
+      var place = placeDetails.getSelected();
+      if (place) openPlaceDetails(place);
+    });
 
     // Show blue user-position marker if GPS position is available
     if (lastGpsPosition && originType === "REAL") {
@@ -624,6 +802,9 @@
         searchInput.value = r.name || "Unnamed";
         hideStatus(destStatus);
         showStatus(destStatus, "Selected: " + (r.name || "Unnamed"), "success");
+        openPlaceDetails(r);
+        showNavigation();
+        if (!lastRouteData) showPlacePreview(r);
       });
       resultsList.appendChild(div);
     });
@@ -633,6 +814,7 @@
   // ── Find route ───────────────────────────────────────────────
   btnRoute.addEventListener("click", function () {
     if (!origin || !destination) return;
+    var requestId = ++routeRequestId;
 
     var dt = datetimeInput.value;
     if (!dt) {
@@ -668,6 +850,7 @@
         });
       })
       .then(function (res) {
+        if (requestId !== routeRequestId) return;
         btnRoute.disabled = false;
         btnRoute.textContent = "Find Route";
         hideStatus(routeStatus);
@@ -697,6 +880,7 @@
         });
       })
       .catch(function (e) {
+        if (requestId !== routeRequestId) return;
         btnRoute.disabled = false;
         btnRoute.textContent = "Find Route";
         showStatus(routeStatus, "Network error: " + e.message, "error");

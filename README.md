@@ -71,6 +71,47 @@ Then open <http://localhost:8000/> in your browser.
 2. Search for a destination such as "India Gate", "Connaught Place", or "AIIMS Delhi".
 3. Pick a departure time and compare a rush-hour result with a night result.
 
+### Map layers and place details
+
+The map defaults to OpenStreetMap streets. Satellite mode uses the documented
+Esri ArcGIS Basemap Styles `arcgis/imagery` style through Esri Leaflet Vector.
+The pinned Esri Leaflet and vector plugin scripts are loaded from the CDN; the
+plugin supplies Esri attribution in Leaflet.
+
+Satellite access needs an ArcGIS public-application API key. Create an API key
+credential with only the `premium:user:basemaps` privilege, set allowed
+referrer/domain URLs for the application, and set an expiration date. This key
+is necessarily visible to browsers: do not put a private credential or the
+Geoapify key here. The committed tree has no frontend build step, so `VITE_*`
+environment variables are not read. Copy `frontend/runtime-config.js.example`
+to `frontend/runtime-config.js` (ignored by Git) and set its key:
+
+```js
+window.PREDICTROUTE_CONFIG = {
+  arcgisApiKey: "YOUR_RESTRICTED_PUBLIC_ARCGIS_KEY"
+};
+```
+
+If the file/key is absent, Street remains active and selecting Satellite shows
+configuration guidance. If Esri rejects the key, the app falls back to Street.
+The key must be scoped and referrer-restricted in the ArcGIS developer portal;
+rotate it if it is exposed outside the intended application.
+
+Esri pricing currently lists 2,000,000 basemap tiles/month free, then
+$0.15 per 1,000 additional tiles. Satellite browsing consumes tiles, so monitor
+usage and verify current pricing/limits before wider use. OSM attribution stays
+visible in Street mode; Esri Leaflet Vector handles Esri imagery attribution.
+See the [Basemap Styles service](https://developers.arcgis.com/documentation/mapping-and-location-services/mapping/basemaps/arcgis-styles/),
+[basemap usage](https://developers.arcgis.com/documentation/mapping-and-location-services/mapping/basemaps/basemap-usage-styles/),
+[Esri Leaflet Vector basemap API](https://developers.arcgis.com/esri-leaflet/api-reference/esri-leaflet-vector/vector-basemap/),
+and [ArcGIS pricing](https://developers.arcgis.com/pricing/).
+
+Place details use the existing Photon search response only: place name, returned
+place type, display location, and OpenStreetMap object type when present. Photon
+does not return trustworthy business photos, phone numbers, websites, or hours;
+the panel says photos are unavailable rather than showing a generic or
+unverified image. No separate photo provider is integrated.
+
 ## Testing
 
 Manual field-testing scenarios are listed in [FIELD_TEST_CHECKLIST.md](FIELD_TEST_CHECKLIST.md). They cover geolocation, the demo origin, destination search, time-of-day routing, error handling, and diagnostics.
@@ -94,6 +135,7 @@ The in-app field-test log:
 - [ ] Add a `requirements.txt` and setup instructions for all dependencies
 - [ ] Document the data source and modelling approach (see `main.ipynb`)
 - [ ] Add automated tests for the backend API
+- [x] Add map layer selection and Photon place details
 - [ ] Improve forecast accuracy and evaluate it against held-out data
 - [ ] Extend coverage beyond Delhi/NCR
 - [ ] Add screenshots or a demo GIF

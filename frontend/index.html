@@ -84,7 +84,22 @@
     <div class="nav-top-bar">
       <button id="btn-back" class="btn btn-back">&larr; Back</button>
       <span class="nav-title">PredictRoute</span>
+      <div class="map-layer-control" role="group" aria-label="Map layer">
+        <button type="button" id="map-layer-street" class="map-layer-button is-active" data-map-layer="street" aria-pressed="true">Street</button>
+        <button type="button" id="map-layer-satellite" class="map-layer-button" data-map-layer="satellite" aria-pressed="false">Satellite</button>
+      </div>
     </div>
+
+    <div id="map-layer-message" class="map-layer-message hidden" role="status" aria-live="polite"></div>
+
+    <aside id="place-details-panel" class="place-details-panel hidden" aria-labelledby="place-details-heading">
+      <div class="place-details-header">
+        <h2 id="place-details-heading">Place details</h2>
+        <button type="button" id="close-place-details" class="place-details-close" aria-label="Close place details">&times;</button>
+      </div>
+      <div id="place-details-content"></div>
+      <button type="button" id="place-details-directions" class="btn btn-primary place-details-directions">Directions</button>
+    </aside>
 
     <div class="nav-bottom-card" id="nav-bottom-card"></div>
 
@@ -93,6 +108,10 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/esri-leaflet@3.0.19/dist/esri-leaflet.js" crossorigin=""></script>
+  <script src="https://unpkg.com/esri-leaflet-vector@4.3.2/dist/esri-leaflet-vector.js" crossorigin=""></script>
+  <script src="/static/runtime-config.js"></script>
+  <script src="/static/ui-state.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
