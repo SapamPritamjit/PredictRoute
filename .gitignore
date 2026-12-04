@@ -1,28 +1,50 @@
-# Data
+# Runtime data and model artifacts
 new_delhi_traffic_dataset/
 cleaned/
 GTFS_Data.csv
+gps_tracks.json
+gps_tracks*.json
+*.parquet
+*.pkl
+lgb_model.pkl
+xgb_model.pkl
+catboost_model.pkl
+ensemble_recipe.json
 
-# Python
+# Credentials and local runtime configuration
+.env
+.env.*
+/frontend/runtime-config.js
+
+# Python caches and environments
 __pycache__/
+.pytest_cache/
 *.py[cod]
 .ipynb_checkpoints/
 *.egg-info/
-.env
 venv/
 .venv/
 
-#file
+# Local logs and generated reports
+*.log
+server_stdout.txt
+server_stderr.txt
+audit_reports/
+final_test_summary.py
+test_summary_final.py
+test_summary_simple.py
+
+# Generated frontend output and dependencies
+node_modules/
+/frontend/node_modules/
+/frontend/build/
+/frontend/assets/
+/frontend/react-index.html
+build/
+dist/
+
+# Local planning files
 fixes_next_steps_models.txt
 process_done.txt
-.env
-.env.example
-*txt
-
-# models
-lgb_model.pkl
-xgb_model.pkl
-ensemble_recipe.json
-catboost_model.pkl
-# Local public-client configuration (do not commit deployment keys)
-/frontend/runtime-config.js
+plan.md
+PLAN-*.md

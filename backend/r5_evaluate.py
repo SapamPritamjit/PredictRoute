@@ -26,7 +26,24 @@ from route import (
 from predict_snapshot import ServingStack, predict_snapshot
 from route import join_snapshot_and_weight
 
-EVAL_DIR = "cleaned/evaluation"
+try:
+    from .evaluation_integrity import (
+        HOLDOUT_DATES,
+        make_evaluation_timestamps,
+        route_overlap_details,
+        two_way_cluster_bootstrap_ci,
+        win_loss_tie_summary,
+    )
+except ImportError:  # direct execution with backend/ on sys.path
+    from evaluation_integrity import (
+        HOLDOUT_DATES,
+        make_evaluation_timestamps,
+        route_overlap_details,
+        two_way_cluster_bootstrap_ci,
+        win_loss_tie_summary,
+    )
+
+EVAL_DIR = "cleaned/evaluation/corrected"
 OD_SEED = 42
 N_OD_PAIRS = 100
 TIMESTAMP_SEED = 123
@@ -232,20 +249,8 @@ def select_od_pairs(graph, n=100, seed=42):
 # Timestamps
 # ═══════════════════════════════════════════════════════════════
 def select_timestamps():
-    dates = [
-        ("2024-08-12", "Mon", False), ("2024-08-14", "Wed", False),
-        ("2024-08-15", "Thu", True), ("2024-08-16", "Fri", False),
-        ("2024-08-17", "Sat", False), ("2024-08-26", "Mon", True),
-    ]
-    hours = [3, 8, 12, 17, 22]
-    ts = []
-    for d, dn, f in dates:
-        for h in hours:
-            p = ("morning" if 7 <= h <= 10 else "midday" if h <= 16
-                 else "evening_rush" if h <= 21 else "night")
-            ts.append({"dt": f"{d} {h:02d}:00", "date": d, "hour": h,
-                        "day": dn, "we": dn in ("Sat", "Sun"), "fest": f, "period": p})
-    return ts
+    """Use only the later notebook test dates; historical selectors stay in reports."""
+    return make_evaluation_timestamps(HOLDOUT_DATES)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -331,10 +336,10 @@ def run_r5():
                 winner = "congestion" if imp_s > 0.01 else ("distance" if imp_s < -0.01 else "tie")
 
                 # Route overlap
-                segs_a = set(edge_arrays["segment_id"][ek] for ek in c_keys)
-                segs_b = set(edge_arrays["segment_id"][ek] for ek in d_keys)
-                shared = segs_a & segs_b
-                shared_pct = len(shared) / max(len(segs_a) | len(segs_b), 1) * 100
+                segs_a = set(int(edge_arrays["segment_id"][ek]) for ek in c_keys)
+                segs_b = set(int(edge_arrays["segment_id"][ek]) for ek in d_keys)
+                overlap = route_overlap_details(segs_a, segs_b)
+                shared_pct = overlap["shared_pct"]
 
                 # Predicted cost
                 c_pred = sum(cong_wt.get(ek, 0) for ek in c_keys)
@@ -359,6 +364,11 @@ def run_r5():
                     "improvement_percent": round(imp_pct, 2),
                     "winner": winner,
                     "shared_edge_pct": round(shared_pct, 1),
+                    "shared_segment_jaccard_pct": round(shared_pct, 1),
+                    "shared_segment_count": overlap["shared_count"],
+                    "route_union_segment_count": overlap["union_count"],
+                    "congestion_route_segment_ids": json.dumps(overlap["route_a_segments"]),
+                    "distance_route_segment_ids": json.dumps(overlap["route_b_segments"]),
                 })
             except ValueError as e:
                 r["validity"] = "invalid"
@@ -378,11 +388,11 @@ def run_r5():
     print(f"Total eval time: {total_time:.0f}s")
 
     # ═══ REPORT ═══
-    n_cw = (vdf["winner"] == "congestion").sum()
-    n_dw = (vdf["winner"] == "distance").sum()
-    n_tie = (vdf["winner"] == "tie").sum()
-    nt = n_cw + n_dw
-    wr = n_cw / nt * 100 if nt else 0
+    win_summary = win_loss_tie_summary(vdf["winner"])
+    n_cw = win_summary["wins"]
+    n_dw = win_summary["losses"]
+    n_tie = win_summary["ties"]
+    wr = win_summary["win_rate_pct"]
     imp = vdf["improvement_percent"]
     deltas = vdf["distance_route_true_time_s"] - vdf["congestion_route_true_time_s"]
 
@@ -396,10 +406,10 @@ def run_r5():
     print(f"  Distance wins:         {n_dw}")
     print(f"  Ties:                  {n_tie}")
     print(f"  Win rate (non-tied):   {wr:.1f}%")
-    print(f"  Mean true time (cong): {vdf['congestion_route_true_time_s'].mean():.1f}s")
-    print(f"  Mean true time (dist): {vdf['distance_route_true_time_s'].mean():.1f}s")
-    print(f"  Median true time (cong): {vdf['congestion_route_true_time_s'].median():.1f}s")
-    print(f"  Median true time (dist): {vdf['distance_route_true_time_s'].median():.1f}s")
+    print(f"  Mean proxy cost (cong): {vdf['congestion_route_true_time_s'].mean():.1f}s")
+    print(f"  Mean proxy cost (dist): {vdf['distance_route_true_time_s'].mean():.1f}s")
+    print(f"  Median proxy cost (cong): {vdf['congestion_route_true_time_s'].median():.1f}s")
+    print(f"  Median proxy cost (dist): {vdf['distance_route_true_time_s'].median():.1f}s")
     print(f"  Mean improvement %:    {imp.mean():.2f}%")
     print(f"  Median improvement %:  {imp.median():.2f}%")
     print(f"  P90 improvement:       {imp.quantile(0.90):.2f}%")
@@ -410,13 +420,29 @@ def run_r5():
 
     print("\n--- R5.19 Paired statistics ---")
     print(f"  Mean delta: {deltas.mean():.2f}s, median: {deltas.median():.2f}s, std: {deltas.std():.2f}s")
-    rng = np.random.RandomState(42)
-    boot = [np.mean(rng.choice(deltas.values, len(deltas), replace=True)) for _ in range(10000)]
-    ci_lo, ci_hi = np.percentile(boot, [2.5, 97.5])
-    print(f"  Bootstrap 95% CI: [{ci_lo:.2f}, {ci_hi:.2f}]")
+    od_clusters = list(zip(vdf["origin_node"].astype(int),
+                            vdf["destination_node"].astype(int)))
+    delta_ci = two_way_cluster_bootstrap_ci(
+        deltas.to_numpy(), vdf["date"].tolist(), od_clusters,
+        n_bootstrap=2000, seed=42,
+        cluster_a_name="date", cluster_b_name="OD-pair",
+    )
+    ci_lo, ci_hi = delta_ci["ci"]
+    non_tied = vdf[vdf["winner"] != "tie"]
+    win_ci = two_way_cluster_bootstrap_ci(
+        (non_tied["winner"] == "congestion").to_numpy(dtype=float),
+        non_tied["date"].tolist(),
+        list(zip(non_tied["origin_node"].astype(int),
+                 non_tied["destination_node"].astype(int))),
+        n_bootstrap=2000, seed=43,
+        cluster_a_name="date", cluster_b_name="OD-pair",
+    )
+    print(f"  Two-way date/OD bootstrap 95% CI: [{ci_lo:.2f}, {ci_hi:.2f}]")
+    print(f"  Non-tie win-rate 95% CI: [{100 * win_ci['ci'][0]:.2f}%, "
+          f"{100 * win_ci['ci'][1]:.2f}%]")
 
-    print("\n--- R5.8 Route overlap ---")
-    print(f"  Mean shared edge %: {vdf['shared_edge_pct'].mean():.1f}%")
+    print("\n--- R5.8 Segment Jaccard overlap ---")
+    print(f"  Mean shared segment Jaccard %: {vdf['shared_segment_jaccard_pct'].mean():.1f}%")
 
     print("\n--- R5.10 Scenario analysis ---")
     for period in ["morning", "midday", "evening_rush", "night"]:
@@ -483,18 +509,41 @@ def run_r5():
         "mean_delta_s": round(float(deltas.mean()), 2),
         "std_delta_s": round(float(deltas.std()), 2),
         "bootstrap_95ci": [round(float(ci_lo), 2), round(float(ci_hi), 2)],
+        "bootstrap_method": delta_ci["method"],
+        "bootstrap_temporal_clusters": int(vdf["date"].nunique()),
+        "bootstrap_timestamp_clusters": int(vdf["timestamp"].nunique()),
+        "bootstrap_od_clusters": int(len(set(od_clusters))),
+        "win_rate_ci95_pct": [round(100 * float(win_ci["ci"][0]), 2),
+                               round(100 * float(win_ci["ci"][1]), 2)],
         "mean_shared_edge_pct": round(float(vdf["shared_edge_pct"].mean()), 1),
+        "mean_shared_segment_jaccard_pct": round(float(vdf["shared_segment_jaccard_pct"].mean()), 1),
+        "substantially_worse_gt10": int((imp < -10).sum()),
         "od_seed": OD_SEED, "ts_seed": TIMESTAMP_SEED,
     }
     with open(f"{EVAL_DIR}/r5_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     with open(f"{EVAL_DIR}/r5_metadata.json", "w") as f:
-        json.dump({"r5_version": "1.0", "total_eval_time_s": round(total_time, 1),
-                    "od_seed": OD_SEED, "ts_seed": TIMESTAMP_SEED,
-                    "gt_source": "engineered_causal.parquet.congestion_ratio",
-                    "leakage": "ground truth scoring only"}, f, indent=2)
+        json.dump({
+            "r5_version": "2.0-corrected-holdout",
+            "total_eval_time_s": round(total_time, 1),
+            "od_seed": OD_SEED,
+            "ts_seed": TIMESTAMP_SEED,
+            "evaluation_dates": list(HOLDOUT_DATES),
+            "evaluation_hours": sorted({row["hour"] for row in timestamps}),
+            "n_timestamps": len(timestamps),
+            "training_dates": ["2024-08-11", "2024-08-24"],
+            "validation_dates": ["2024-08-25", "2024-08-28"],
+            "evaluation_period_is_disjoint_from_training_and_validation": True,
+            "historical_results_preserved_at": "cleaned/evaluation/r5_*.csv and r5_*.json",
+            "gt_source": "engineered_causal.parquet.congestion_ratio, accessed only after routes are selected",
+            "feature_source": "frozen CatBoost replay snapshots; test-date feature construction independently verified by rolling_origin_evaluation.py",
+            "leakage": "test outcomes are scoring-only; forecast features use only observations before each timestamp",
+            "confidence_intervals": "two-way pigeonhole bootstrap over date and OD-pair clusters; only two dates, diagnostic only",
+            "overlap_definition": "segment-ID Jaccard overlap: 100 * |A intersection B| / |A union B|",
+            "score_interpretation": "probe-density proxy-derived route cost; not observed or actual travel-time accuracy",
+        }, f, indent=2)
 
-    print(f"\n  Saved: r5_od_pairs.csv, r5_results.csv, r5_summary.json, r5_metadata.json")
+    print(f"\n  Saved corrected artifacts under {EVAL_DIR}")
 
     print("\n" + "=" * 70)
     print("  R5 FINAL VERDICT")
@@ -503,9 +552,10 @@ def run_r5():
     print(f"  Mean improvement: {imp.mean():.2f}%")
     print(f"  Median improvement: {imp.median():.2f}%")
     if wr > 50 and imp.mean() > 0:
-        print("\n  R5 PASSED — END-TO-END ROUTING VALUE VERIFIED")
+        print("\n  R5 COMPLETE — PROXY-SCORED ROUTE COMPARISON FAVORS CONGESTION")
     else:
-        print("\n  R5 PASSED — EVALUATION COMPLETE, ROUTING ADVANTAGE NOT ESTABLISHED")
+        print("\n  R5 COMPLETE — PROXY-SCORED ROUTING ADVANTAGE NOT ESTABLISHED")
+    print("  The target is a probe-density proxy, not actual travel time.")
 
     return rdf, summary
 

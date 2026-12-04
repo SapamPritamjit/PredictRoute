@@ -17,6 +17,8 @@ prediction source; TomTom provides supplementary live ratios where available.
 """
 from __future__ import annotations
 
+import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -42,13 +44,34 @@ load_dotenv(_backend_dir / ".env")
 # ── Locked constants (must match route.py / predict_snapshot.py) ──
 SNAP_RADIUS_M = 400.0
 DEST_FALLBACK_RADIUS_M = 600.0
+TOMTOM_MAX_QUERIES_PER_ROUTE = 80
+TOMTOM_ROUTE_QUERY_BUDGET_SECONDS = 4.0
+DEFAULT_TOMTOM_REQUESTS_PER_SECOND = 5.0
 
 # ── Lazy-loaded singletons ───────────────────────────────────────
 _graph = None
 _stack = None
 _tomtom_client = None
+_road_geometry_store = None
 _segment_midpoints: dict[int, tuple[float, float]] = {}
 _artifact_validation_reports: dict[Path, Any] = {}
+_poi_backend_request_count = 0
+_logger = logging.getLogger(__name__)
+
+
+class TimedRouteJSONResponse(JSONResponse):
+    """Measure route JSON encoding without changing the response contract."""
+
+    def render(self, content: Any) -> bytes:
+        started = time.perf_counter()
+        body = super().render(content)
+        _logger.info(
+            "[/route] response_serialization=%.3fs bytes=%d",
+            time.perf_counter() - started,
+            len(body),
+        )
+        return body
+
 
 # ── TomTom client factory (overridable in tests) ───────────────────
 _tomtom_client_factory: Optional[Callable[[], "TomTomClient"]] = None
@@ -69,41 +92,58 @@ def _create_tomtom_client():
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """Validate artifacts, then load graph + model + clients at startup."""
-    global _graph, _stack, _tomtom_client, _segment_midpoints
+    global _graph, _stack, _tomtom_client, _road_geometry_store, _segment_midpoints
     from backend.artifact_paths import resolve_artifact_root
     from backend.artifact_validation import validate_artifacts
+    from backend.road_geometry import (
+        GEOMETRY_SIDECAR_RELATIVE_PATH,
+        RoadGeometryStore,
+    )
     from backend.route import load_graph
     from backend.predict_snapshot import ServingStack
 
-    artifact_root = resolve_artifact_root()
-    if artifact_root not in _artifact_validation_reports:
-        report = validate_artifacts(artifact_root)
-        _artifact_validation_reports[artifact_root] = report
-        for missing_path in report.optional_missing:
-            print(
-                "Optional replay artifact missing: "
-                f"{missing_path}; forecast serving will continue, replay mode will not."
-            )
-        for issue in report.optional_issues:
-            print(f"Optional artifact validation warning: {issue}")
+    try:
+        startup_started = time.perf_counter()
+        artifact_root = resolve_artifact_root()
+        if artifact_root not in _artifact_validation_reports:
+            report = validate_artifacts(artifact_root)
+            _artifact_validation_reports[artifact_root] = report
+            for missing_path in report.optional_missing:
+                print(
+                    "Optional replay artifact missing: "
+                    f"{missing_path}; forecast serving will continue, replay mode will not."
+                )
+            for issue in report.optional_issues:
+                print(f"Optional artifact validation warning: {issue}")
 
-    _graph = load_graph()
-    _stack = ServingStack()
-    _tomtom_client = _create_tomtom_client()
+        graph_load_started = time.perf_counter()
+        _graph = load_graph()
+        graph_load_seconds = time.perf_counter() - graph_load_started
+        _road_geometry_store = RoadGeometryStore(
+            artifact_root / GEOMETRY_SIDECAR_RELATIVE_PATH
+        )
+        model_load_started = time.perf_counter()
+        _stack = ServingStack()
+        model_load_wall_seconds = time.perf_counter() - model_load_started
+        _tomtom_client = _create_tomtom_client()
 
-    # Precompute segment midpoints for TomTom queries
-    _segment_midpoints = _build_segment_midpoints(_graph)
+        # Precompute segment midpoints for TomTom queries
+        _segment_midpoints = _build_segment_midpoints(_graph)
 
-    if _tomtom_client.available:
-        print("TomTom live traffic: ENABLED (API key configured)")
-    else:
-        print("TomTom live traffic: DISABLED (no API key — using historical fallback)")
-
-    yield
-
-    if _tomtom_client is not None:
-        _tomtom_client.close()
-
+        if _tomtom_client.available:
+            print("TomTom live traffic: ENABLED (API key configured)")
+        else:
+            print("TomTom live traffic: DISABLED (no API key — using historical fallback)")
+        _logger.info(
+            "[startup] graph_load=%.3fs model_load=%.3fs (stack=%.3fs) total=%.3fs",
+            graph_load_seconds,
+            model_load_wall_seconds,
+            getattr(_stack, "load_seconds", model_load_wall_seconds),
+            time.perf_counter() - startup_started,
+        )
+        yield
+    finally:
+        await _shutdown_provider()
 
 def _build_segment_midpoints(graph) -> dict[int, tuple[float, float]]:
     """Precompute midpoints for each unique segment.
@@ -133,6 +173,74 @@ def _build_segment_midpoints(graph) -> dict[int, tuple[float, float]]:
             midpoints[seg_id] = (mid_lat, mid_lon)
 
     return midpoints
+
+
+def _snapshot_segment_ids(snapshot) -> set[int]:
+    segment_ids: set[int] = set()
+    column = "segmentId" if "segmentId" in snapshot.columns else "segment_id"
+    for raw_segment_id in snapshot[column].tolist():
+        if isinstance(raw_segment_id, (bool, np.bool_)):
+            continue
+        try:
+            segment_id = int(raw_segment_id)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if segment_id == raw_segment_id:
+            segment_ids.add(segment_id)
+    return segment_ids
+
+
+def _route_candidate_segment_ids(route_options, valid_segment_ids: set[int]) -> list[int]:
+    """Collect route-relevant traffic IDs in round-robin alternative order."""
+    per_route: list[list[int]] = []
+    for option in route_options:
+        route_ids: list[int] = []
+        seen_on_route: set[int] = set()
+        for edge in getattr(option, "path", ()):
+            if not isinstance(edge, dict):
+                continue
+            raw_segment_id = (
+                edge.get("parent_segment_id")
+                if edge.get("edge_type") == "synthetic_reverse"
+                else edge.get("segmentId")
+            )
+            if isinstance(raw_segment_id, (bool, np.bool_)):
+                continue
+            try:
+                segment_id = int(raw_segment_id)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if segment_id in valid_segment_ids and segment_id not in seen_on_route:
+                route_ids.append(segment_id)
+                seen_on_route.add(segment_id)
+        per_route.append(route_ids)
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for position in range(max((len(route_ids) for route_ids in per_route), default=0)):
+        for route_ids in per_route:
+            if position < len(route_ids) and route_ids[position] not in seen:
+                ordered.append(route_ids[position])
+                seen.add(route_ids[position])
+    return ordered
+
+
+def _tomtom_route_query_limit(tomtom) -> int:
+    """Bound live queries to a four-second budget at the configured request rate."""
+    requests_per_second = getattr(
+        tomtom,
+        "requests_per_second",
+        DEFAULT_TOMTOM_REQUESTS_PER_SECOND,
+    )
+    if (
+        isinstance(requests_per_second, bool)
+        or not isinstance(requests_per_second, (int, float, np.number))
+        or not math.isfinite(float(requests_per_second))
+        or float(requests_per_second) <= 0
+    ):
+        requests_per_second = DEFAULT_TOMTOM_REQUESTS_PER_SECOND
+    budget = math.floor(float(requests_per_second) * TOMTOM_ROUTE_QUERY_BUDGET_SECONDS)
+    return min(TOMTOM_MAX_QUERIES_PER_ROUTE, max(1, budget))
 
 
 # ── App ───────────────────────────────────────────────────────────
@@ -181,6 +289,65 @@ _CORS_ORIGINS = _os.environ.get(
     "http://localhost:8000,http://127.0.0.1:8000",
 ).split(",")
 
+class _RouteTimingMiddleware:
+    """Log end-to-end backend and pre-send serialization time for route calls."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") != "/route"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        response_started = None
+        response_body: list[bytes] = []
+
+        async def timed_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = time.perf_counter()
+            if message.get("type") == "http.response.body":
+                response_body.append(message.get("body", b""))
+            await send(message)
+            if (
+                message.get("type") == "http.response.body"
+                and not message.get("more_body", False)
+            ):
+                finished = time.perf_counter()
+                endpoint_seconds = None
+                try:
+                    payload = json.loads(b"".join(response_body))
+                    raw_endpoint_seconds = payload.get("request_time_seconds")
+                    if isinstance(raw_endpoint_seconds, (int, float)):
+                        endpoint_seconds = float(raw_endpoint_seconds)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+                serialization_seconds = None
+                if response_started is not None and endpoint_seconds is not None:
+                    serialization_seconds = max(
+                        0.0,
+                        response_started - started - endpoint_seconds,
+                    )
+                _logger.info(
+                    "[/route] ASGI total=%.3fs endpoint=%.3fs "
+                    "serialization_pre_send=%s response_send=%.3fs",
+                    finished - started,
+                    endpoint_seconds if endpoint_seconds is not None else float("nan"),
+                    f"{serialization_seconds:.3f}s"
+                    if serialization_seconds is not None else "unavailable",
+                    finished - response_started if response_started is not None else 0.0,
+                )
+
+        await self.app(scope, receive, timed_send)
+
+
+app.add_middleware(_RouteTimingMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
@@ -189,10 +356,73 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Place search provider (lazy singleton) ───────────────────────
-from backend.places import PhotonProvider
+# ── Place search providers (lazy singletons) ─────────────────────
+from backend.places import PhotonProvider, PhotonProviderError, PhotonTimeoutError, parse_photon_bbox
+from backend.geoapify_places import (
+    DEFAULT_RESULT_LIMIT as GEOAPIFY_DEFAULT_RESULT_LIMIT,
+    MAX_RESULT_LIMIT as GEOAPIFY_MAX_RESULT_LIMIT,
+    MAX_ROUTE_BUFFER_METERS as GEOAPIFY_MAX_ROUTE_BUFFER_METERS,
+    SUPPORTED_UI_CATEGORIES,
+    GeoapifyPlacesError as RouteGeoapifyPlacesError,
+    GeoapifyPlacesProvider as RouteGeoapifyPlacesProvider,
+    parse_geoapify_bbox,
+    parse_geoapify_route_geometry,
+)
+from backend.poi import (
+    GeoapifyNotConfiguredError,
+    GeoapifyPlacesProvider,
+    GeoapifyProviderError,
+    GeoapifyTimeoutError,
+    CATEGORY_LABELS,
+    DEFAULT_LIMIT as DEFAULT_POI_LIMIT,
+    MAX_LIMIT as MAX_POI_LIMIT,
+)
+
+class RoutePoiSearchRequest(BaseModel):
+    categories: list[str] = Field(..., min_length=1, max_length=len(SUPPORTED_UI_CATEGORIES))
+    route_geometry: dict[str, Any]
+    corridor_meters: float = Field(
+        500.0,
+        gt=0,
+        le=GEOAPIFY_MAX_ROUTE_BUFFER_METERS,
+        allow_inf_nan=False,
+        description="Search buffer in metres on either side of the selected road route",
+    )
+    limit: int = Field(
+        GEOAPIFY_DEFAULT_RESULT_LIMIT,
+        ge=1,
+        le=GEOAPIFY_MAX_RESULT_LIMIT,
+    )
+
+    @field_validator("categories")
+    @classmethod
+    def validate_route_poi_categories(cls, categories: list[str]) -> list[str]:
+        selected_categories = list(dict.fromkeys(categories))
+        if not selected_categories or any(
+            category not in SUPPORTED_UI_CATEGORIES for category in selected_categories
+        ):
+            raise ValueError("Unsupported nearby place category")
+        return selected_categories
+
+    @field_validator("corridor_meters", mode="before")
+    @classmethod
+    def reject_boolean_route_poi_corridor(cls, corridor_meters: Any) -> Any:
+        if isinstance(corridor_meters, bool):
+            raise ValueError("corridor_meters must be numeric metres")
+        return corridor_meters
+
+    @field_validator("route_geometry")
+    @classmethod
+    def validate_route_poi_geometry(cls, route_geometry: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return parse_geoapify_route_geometry(route_geometry)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+
 
 _provider: PhotonProvider | None = None
+_geoapify_provider: RouteGeoapifyPlacesProvider | None = None
+_poi_provider: GeoapifyPlacesProvider | None = None
 
 
 def _get_provider() -> PhotonProvider:
@@ -202,13 +432,53 @@ def _get_provider() -> PhotonProvider:
     return _provider
 
 
-@app.on_event("shutdown")
-def _shutdown_provider():
-    global _provider
-    if _provider is not None:
-        _provider.close()
-        _provider = None
+def _get_poi_provider() -> GeoapifyPlacesProvider:
+    global _poi_provider
+    if _poi_provider is None:
+        _poi_provider = GeoapifyPlacesProvider()
+    return _poi_provider
 
+def _configured_geoapify_limit() -> int:
+    raw_limit = _os.environ.get("GEOAPIFY_POI_LIMIT", str(GEOAPIFY_DEFAULT_RESULT_LIMIT))
+    try:
+        configured_limit = int(raw_limit)
+    except (TypeError, ValueError):
+        configured_limit = GEOAPIFY_DEFAULT_RESULT_LIMIT
+    return min(GEOAPIFY_MAX_RESULT_LIMIT, max(1, configured_limit))
+
+
+def _get_geoapify_provider() -> RouteGeoapifyPlacesProvider:
+    global _geoapify_provider
+    if _geoapify_provider is None:
+        _geoapify_provider = RouteGeoapifyPlacesProvider(
+            api_key=_os.environ.get("GEOAPIFY_API_KEY"),
+            result_limit=_configured_geoapify_limit(),
+        )
+    return _geoapify_provider
+
+
+async def _shutdown_provider():
+    global _tomtom_client, _road_geometry_store, _provider, _geoapify_provider, _poi_provider
+    tomtom, geometry, photon, legacy_poi, geoapify = (
+        _tomtom_client, _road_geometry_store, _provider, _poi_provider, _geoapify_provider
+    )
+    _tomtom_client = None
+    _road_geometry_store = None
+    _provider = None
+    _poi_provider = None
+    _geoapify_provider = None
+    for client in (tomtom, geometry, photon, legacy_poi):
+        if client is None:
+            continue
+        try:
+            client.close()
+        except Exception:
+            _logger.exception("Unable to close %s during shutdown", type(client).__name__)
+    if geoapify is not None:
+        try:
+            await geoapify.aclose()
+        except Exception:
+            _logger.exception("Unable to close Geoapify Places provider during shutdown")
 
 # ── Static files (frontend) ─────────────────────────────────────
 _FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -232,17 +502,27 @@ def search_places(
     q: str = Query(..., min_length=1, max_length=200, description="Search query"),
     lat: float | None = Query(None, ge=-90, le=90, description="Latitude bias"),
     lon: float | None = Query(None, ge=-180, le=180, description="Longitude bias"),
+    bbox: str | None = Query(None, description="Photon bbox: minLon,minLat,maxLon,maxLat"),
     limit: int = Query(5, ge=1, le=10, description="Max results"),
 ):
     q = q.strip()
     if not q:
         raise HTTPException(status_code=422, detail="Query must not be empty or whitespace")
 
+    try:
+        search_bbox = parse_photon_bbox(bbox)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     provider = _get_provider()
     try:
-        results = provider.search(q, lat=lat, lon=lon, limit=limit)
+        results = provider.search(q, lat=lat, lon=lon, limit=limit, bbox=search_bbox)
+    except PhotonTimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Place search provider timed out.") from exc
+    except PhotonProviderError as exc:
+        raise HTTPException(status_code=502, detail=f"Provider error: {exc}") from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Provider error: {exc}")
+        raise HTTPException(status_code=502, detail=f"Provider error: {exc}") from exc
 
     return {
         "query": q,
@@ -260,6 +540,223 @@ def search_places(
         ],
     }
 
+
+@app.get("/api/pois")
+async def discover_pois(
+    request: Request,
+    categories: str = Query(..., min_length=1, description="Comma-separated nearby POI categories"),
+    bbox: str = Query(..., description="Visible map bbox: minLon,minLat,maxLon,maxLat"),
+    limit: int = Query(GEOAPIFY_DEFAULT_RESULT_LIMIT, ge=1, le=GEOAPIFY_MAX_RESULT_LIMIT),
+):
+    selected_categories = tuple(dict.fromkeys(
+        category.strip() for category in categories.split(",") if category.strip()
+    ))
+    if not selected_categories or any(
+        category not in SUPPORTED_UI_CATEGORIES for category in selected_categories
+    ):
+        raise HTTPException(status_code=422, detail="Unsupported nearby place category")
+
+    try:
+        search_bbox = parse_geoapify_bbox(bbox)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    global _poi_backend_request_count
+    _poi_backend_request_count += 1
+    backend_request_number = _poi_backend_request_count
+    raw_request_id = request.headers.get("x-poi-request-id", "")
+    request_id = (
+        raw_request_id
+        if 0 < len(raw_request_id) <= 80
+        and all(character.isascii() and (character.isalnum() or character in "-_.:") for character in raw_request_id)
+        else None
+    )
+    started_at = time.perf_counter()
+    _logger.info(
+        "[POI] Backend request started %s",
+        {
+            "request_id": request_id,
+            "backend_request_number": backend_request_number,
+            "selected_categories": selected_categories,
+            "bbox": search_bbox,
+            "result_limit": limit,
+            "geoapify_api_calls_planned": 1,
+        },
+    )
+    provider = _get_geoapify_provider()
+    try:
+        results = await provider.search(
+            selected_categories,
+            bbox=search_bbox,
+            limit=limit,
+            request_id=request_id,
+        )
+    except RouteGeoapifyPlacesError as exc:
+        status_code = {
+            "MISSING_API_KEY": 503,
+            "AUTHENTICATION": 502,
+            "RATE_LIMIT": 429,
+            "SERVER_ERROR": 502,
+            "TIMEOUT": 504,
+            "NETWORK": 503,
+            "INVALID_RESPONSE": 502,
+            "HTTP_ERROR": 502,
+        }.get(exc.code, 502)
+        _logger.info(
+            "[POI] Backend request completed %s",
+            {
+                "request_id": request_id,
+                "backend_request_number": backend_request_number,
+                "status": status_code,
+                "geoapify_api_calls": 0 if exc.code == "MISSING_API_KEY" else 1,
+                "feature_count": None,
+                "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                "error_code": exc.code,
+            },
+        )
+        raise HTTPException(status_code=status_code, detail=str(exc)) from None
+
+    _logger.info(
+        "[POI] Backend request completed %s",
+        {
+            "request_id": request_id,
+            "backend_request_number": backend_request_number,
+            "status": 200,
+            "geoapify_api_calls": 1,
+            "feature_count": len(results),
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 2),
+            "error_code": None,
+        },
+    )
+    return {"count": len(results), "results": [result.as_api_result() for result in results]}
+
+
+@app.post("/api/pois/route")
+async def discover_pois_along_route(
+    request: Request,
+    payload: RoutePoiSearchRequest,
+):
+    """Find Geoapify places inside a metric corridor around a road route."""
+    global _poi_backend_request_count
+    _poi_backend_request_count += 1
+    backend_request_number = _poi_backend_request_count
+    raw_request_id = request.headers.get("x-poi-request-id", "")
+    request_id = (
+        raw_request_id
+        if 0 < len(raw_request_id) <= 80
+        and all(character.isascii() and (character.isalnum() or character in "-_.:") for character in raw_request_id)
+        else None
+    )
+    started_at = time.perf_counter()
+    _logger.info(
+        "[POI] Route-corridor backend request started %s",
+        {
+            "request_id": request_id,
+            "backend_request_number": backend_request_number,
+            "selected_categories": tuple(payload.categories),
+            "route_vertex_count": len(payload.route_geometry["coordinates"]),
+            "corridor_meters": payload.corridor_meters,
+            "result_limit": payload.limit,
+            "geoapify_api_calls_planned": 1,
+        },
+    )
+    provider = _get_geoapify_provider()
+    try:
+        results = await provider.search_along_route(
+            payload.categories,
+            route_geometry=payload.route_geometry,
+            corridor_meters=payload.corridor_meters,
+            limit=payload.limit,
+            request_id=request_id,
+        )
+    except RouteGeoapifyPlacesError as exc:
+        status_code = {
+            "MISSING_API_KEY": 503,
+            "AUTHENTICATION": 502,
+            "RATE_LIMIT": 429,
+            "SERVER_ERROR": 502,
+            "TIMEOUT": 504,
+            "NETWORK": 503,
+            "INVALID_RESPONSE": 502,
+            "HTTP_ERROR": 502,
+        }.get(exc.code, 502)
+        _logger.info(
+            "[POI] Route-corridor backend request completed %s",
+            {
+                "request_id": request_id,
+                "backend_request_number": backend_request_number,
+                "status": status_code,
+                "geoapify_api_calls": 0 if exc.code == "MISSING_API_KEY" else 1,
+                "feature_count": None,
+                "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                "error_code": exc.code,
+            },
+        )
+        raise HTTPException(status_code=status_code, detail=str(exc)) from None
+
+    _logger.info(
+        "[POI] Route-corridor backend request completed %s",
+        {
+            "request_id": request_id,
+            "backend_request_number": backend_request_number,
+            "status": 200,
+            "geoapify_api_calls": 1,
+            "feature_count": len(results),
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 2),
+            "error_code": None,
+        },
+    )
+    return {"count": len(results), "results": [result.as_api_result() for result in results]}
+
+
+# ── GET /api/nearby — bounded Geoapify viewport discovery ─────────
+@app.get("/api/nearby")
+def search_nearby(
+    category: Literal["shops", "hospitals", "markets", "parking"] = Query(...),
+    west: float = Query(..., ge=-180, le=180),
+    south: float = Query(..., ge=-90, le=90),
+    east: float = Query(..., ge=-180, le=180),
+    north: float = Query(..., ge=-90, le=90),
+    limit: int = Query(DEFAULT_POI_LIMIT, ge=1, le=MAX_POI_LIMIT),
+):
+    provider = _get_poi_provider()
+    if not provider.available:
+        raise HTTPException(status_code=503, detail="Nearby POI discovery is not configured.")
+    try:
+        results = provider.search(
+            category, west=west, south=south, east=east, north=north, limit=limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GeoapifyNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeoapifyTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except GeoapifyProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "category": category,
+        "category_label": CATEGORY_LABELS[category],
+        "count": len(results),
+        "results": [
+            {
+                "id": place.id,
+                "name": place.name,
+                "latitude": place.latitude,
+                "longitude": place.longitude,
+                "category": place.category,
+                "category_label": place.category_label,
+                "categories": list(place.categories),
+                "display_name": place.display_name,
+                "phone": place.phone,
+                "website": place.website,
+                "opening_hours": place.opening_hours,
+                "source": "Geoapify",
+            }
+            for place in results
+        ],
+    }
 
 # ── Vehicle profile for energy estimation ────────────────────────
 # Pydantic v2 model — optional nested field on RouteRequest.
@@ -291,21 +788,19 @@ class Vehicle(BaseModel):
 
     # ----- Field validators (Pydantic v2) -----
 
-    @field_validator(
-        "efficiency", "energy_price", "battery_capacity_kwh", mode="before"
-    )
-    @classmethod
-    def reject_boolean_numeric_inputs(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("Boolean values are not valid numeric inputs")
-        return value
-
     @field_validator("category")
     @classmethod
     def validate_category(cls, v: str) -> str:
         if v not in ("car", "motorcycle", "scooter"):
             raise ValueError("category must be one of: car, motorcycle, scooter")
         return v
+
+    @field_validator("efficiency", "energy_price", "battery_capacity_kwh", mode="before")
+    @classmethod
+    def reject_boolean_numeric_values(cls, value: Any) -> Any:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("Numeric vehicle fields must not be booleans")
+        return value
 
     @field_validator("efficiency")
     @classmethod
@@ -343,11 +838,11 @@ class Vehicle(BaseModel):
 
     @model_validator(mode="after")
     def check_battery_consistency(self) -> "Vehicle":
-        """Require battery capacity only for electric vehicles."""
-        if self.energy_type == "electric" and self.battery_capacity_kwh is None:
-            raise ValueError("battery_capacity_kwh is required for electric vehicles")
+        """Ensure battery_capacity_kwh is supplied only for electric vehicles."""
         if self.battery_capacity_kwh is not None and self.energy_type != "electric":
             raise ValueError("battery_capacity_kwh can only be supplied for electric vehicles")
+        if self.energy_type == "electric" and self.battery_capacity_kwh is None:
+            raise ValueError("battery_capacity_kwh is required for electric vehicles")
         return self
 
 
@@ -366,10 +861,20 @@ class RouteRequest(BaseModel):
         description="Prediction mode: 'replay' (2024-08-11..30) or 'forecast' (>=2024-08-31). "
                     "Auto-resolved from date if omitted.",
     )
+    travel_mode: Literal["car", "motorcycle", "bus", "bicycle", "walking"] = Field(
+        "car",
+        description="Selected planner travel mode. Only car and motorcycle have energy defaults.",
+    )
+    energy_type: Literal["petrol", "diesel", "electric"] = Field(
+        "petrol",
+        description="Selected energy type for backend-provided estimate defaults.",
+    )
     vehicle: Opt[Vehicle] = Field(
         None,
-        description="Optional vehicle profile for energy estimation. "
-        "When omitted, no energy fields appear in the response.",
+        description=(
+            "Deprecated compatibility override for older API clients. The planner "
+            "uses backend-provided defaults and does not send this field."
+        ),
     )
 
     @field_validator(
@@ -377,11 +882,12 @@ class RouteRequest(BaseModel):
     )
     @classmethod
     def validate_coordinates_finite(cls, value: Any) -> Any:
+        # Booleans coerce to 0/1 in Python but are not valid geographic input.
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("Coordinates must be numeric values, not booleans")
         # Check values that can be represented as floats without replacing the
         # original input; Pydantic remains responsible for normal coercion and
         # type errors, followed by the geographic range constraints.
-        if isinstance(value, bool):
-            raise ValueError("Coordinates must be numeric, not booleans")
         try:
             numeric_value = float(value)
         except (TypeError, ValueError, OverflowError):
@@ -392,13 +898,28 @@ class RouteRequest(BaseModel):
 
 
 # ── Coordinate snapping ─────────────────────────────────────────
-def _find_nearest_node(lat: float, lon: float, graph) -> tuple[int, float]:
+def _find_nearest_node(
+    lat: float,
+    lon: float,
+    graph,
+    candidate_nodes=None,
+) -> tuple[int, float]:
     """Vectorised haversine snap — returns (node_id, distance_m).
 
-    The nodes dict stores ``node_id -> (lon, lat)``.
+    The nodes dict stores ``node_id -> (lon, lat)``. When *candidate_nodes* is
+    supplied, only those graph nodes participate in the nearest-node lookup.
     """
     nodes = graph.nodes
-    node_ids = np.array(list(nodes.keys()), dtype=np.int64)
+    node_ids = np.fromiter(
+        (
+            node_id
+            for node_id in nodes
+            if candidate_nodes is None or node_id in candidate_nodes
+        ),
+        dtype=np.int64,
+    )
+    if node_ids.size == 0:
+        raise ValueError("The routing graph has no candidate nodes to snap to")
     coords = np.array([nodes[nid] for nid in node_ids])  # (N, 2): lon, lat
 
     lon1 = np.radians(lon)
@@ -419,31 +940,47 @@ def _snap_coordinate(
     lat: float, lon: float, label: str, graph,
     fallback_radius: float | None = None,
 ):
-    """Snap user coordinate to nearest graph node.
+    """Snap to the nearest node in the routable largest SCC.
 
-    Enforces SNAP_RADIUS_M radius and SCC membership.
-    If *fallback_radius* is provided and the nearest node exceeds
-    SNAP_RADIUS_M but is within *fallback_radius*, the snap is allowed
-    (used for destination-only relaxed snapping).
-    Returns (node_id, snap_distance_m, snapped_lat, snapped_lon, used_fallback).
+    An isolated or disconnected graph node must not shadow a nearby connected
+    node that is still inside the endpoint's existing snap limit. Destination
+    fallback remains capped at its configured radius; origin snaps use
+    SNAP_RADIUS_M. Returns (node_id, distance_m, snapped_lat, snapped_lon,
+    used_fallback).
     """
-    node_id, dist_m = _find_nearest_node(lat, lon, graph)
-    used_fallback = False
+    node_id, dist_m = _find_nearest_node(
+        lat, lon, graph, candidate_nodes=graph.scc_nodes
+    )
+    node_lon, node_lat = graph.nodes[node_id]
+    snap_limit_m = max(
+        SNAP_RADIUS_M,
+        fallback_radius if fallback_radius is not None else SNAP_RADIUS_M,
+    )
+    used_fallback = dist_m > SNAP_RADIUS_M
 
-    if dist_m > SNAP_RADIUS_M:
-        if fallback_radius is not None and dist_m <= fallback_radius:
-            used_fallback = True
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{label}: nearest graph node is {dist_m:.0f} m away, "
-                    f"exceeds the {SNAP_RADIUS_M:.0f} m snap radius. "
-                    f"This location may be outside the supported Delhi routing "
-                    f"coverage, or the road network may be too sparse nearby. "
-                    f"Try a point closer to a major road."
-                ),
+    if dist_m > snap_limit_m:
+        nearest_node_id, nearest_node_distance_m = _find_nearest_node(lat, lon, graph)
+        disconnected_detail = ""
+        if nearest_node_id not in graph.scc_nodes:
+            disconnected_detail = (
+                f" The overall nearest graph node {nearest_node_id} is in a "
+                f"disconnected section ({nearest_node_distance_m:.0f} m away); "
+                f"the nearest connected node is outside the permitted snap limit."
             )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{label}: selected coordinate (lat={lat:.6f}, lon={lon:.6f}) "
+                f"is {dist_m:.0f} m away from nearest graph node in the largest "
+                f"strongly connected component {node_id} "
+                f"(lat={node_lat:.6f}, lon={node_lon:.6f}); this exceeds "
+                f"the {snap_limit_m:.0f} m snap radius. "
+                f"This location may be outside the supported routing coverage "
+                f"or the road network may be too sparse nearby. "
+                f"Try a point closer to a connected mapped road."
+                f"{disconnected_detail}"
+            ),
+        )
 
     if node_id not in graph.scc_nodes:
         raise HTTPException(
@@ -456,7 +993,6 @@ def _snap_coordinate(
             ),
         )
 
-    node_lon, node_lat = graph.nodes[node_id]
     return node_id, dist_m, node_lat, node_lon, used_fallback
 
 
@@ -514,6 +1050,8 @@ def _serialize_route_option(
     option,
     vehicle: Opt[Vehicle] = None,
     traffic_coverage: dict[str, Any] | None = None,
+    energy_estimates: dict[str, dict[str, dict]] | None = None,
+    selected_profile: tuple[str, str] | None = None,
 ) -> dict:
     """Flatten one RouteResult into the public route_options contract."""
     base = {
@@ -553,20 +1091,45 @@ def _serialize_route_option(
     if traffic_coverage is not None:
         base.update(traffic_coverage)
 
+    from backend.energy import energy_estimates_for_distance
+
+    if energy_estimates is None:
+        energy_estimates = energy_estimates_for_distance(option.total_distance_km)
+    base["energy_estimates"] = energy_estimates
+
+    selected_estimate = None
+    if selected_profile is not None:
+        category, energy_type = selected_profile
+        selected_estimate = energy_estimates.get(category, {}).get(energy_type)
+
     if vehicle is not None:
         from backend.energy import calculate_energy
 
-        # Extract primitives from validated Vehicle model
-        distance_km = option.total_distance_km
-        energy = calculate_energy(
+        selected_estimate = calculate_energy(
             energy_type=vehicle.energy_type,
             efficiency=vehicle.efficiency,
             energy_price=vehicle.energy_price,
             battery_capacity_kwh=vehicle.battery_capacity_kwh,
-            distance_km=distance_km,
+            distance_km=option.total_distance_km,
         )
-        base.update(energy)
-        base["energy_distance_basis"] = "graph_routed_distance_km"
+        selected_estimate.update({
+            "vehicle_category": vehicle.category,
+            "energy_type": vehicle.energy_type,
+            "energy_price_unit": {
+                "petrol": "INR/L",
+                "diesel": "INR/L",
+                "cng": "INR/kg",
+                "electric": "INR/kWh",
+            }[vehicle.energy_type],
+            "currency": "INR",
+            "reference_location": None,
+            "estimate_basis": "User-provided values from a legacy API client.",
+            "price_is_live": False,
+            "is_approximate": False,
+        })
+
+    if selected_estimate is not None:
+        base.update(selected_estimate)
 
     base["optimization_cost_includes_connectors"] = False
     return base
@@ -622,7 +1185,7 @@ def _route_traffic_coverage(
 
 
 # ── POST /route ──────────────────────────────────────────────────
-@app.post("/route")
+@app.post("/route", response_class=TimedRouteJSONResponse)
 def post_route(req: RouteRequest):
     t_start = time.perf_counter()
 
@@ -632,13 +1195,17 @@ def post_route(req: RouteRequest):
 
     # ── Snap coordinates to graph nodes ──
     t_snap = time.perf_counter()
+    t_origin_snap = time.perf_counter()
     origin_id, origin_snap_m, origin_lat, origin_lon, origin_used_fallback = _snap_coordinate(
         req.origin_lat, req.origin_lon, "Origin", graph,
     )
+    origin_snap_seconds = time.perf_counter() - t_origin_snap
+    t_destination_snap = time.perf_counter()
     dest_id, dest_snap_m, dest_lat, dest_lon, dest_used_fallback = _snap_coordinate(
         req.dest_lat, req.dest_lon, "Destination", graph,
         fallback_radius=DEST_FALLBACK_RADIUS_M,
     )
+    destination_snap_seconds = time.perf_counter() - t_destination_snap
     # Preserve user's actual destination for UI marker
     dest_actual_lat = req.dest_lat
     dest_actual_lon = req.dest_lon
@@ -676,21 +1243,60 @@ def post_route(req: RouteRequest):
         "query_sampled": False,
     }
     live_override_segment_ids: set[int] = set()
+    snapshot_segment_ids = _snapshot_segment_ids(snapshot)
+    candidate_route_seconds = 0.0
+    candidate_join_seconds = 0.0
+    candidate_adjacency_seconds = 0.0
+    candidate_search_seconds = 0.0
+    candidate_segment_ids: list[int] = []
+    tomtom_query_limit = 0
 
     if tomtom is not None and tomtom.available:
         try:
             import pandas as pd
             from backend.tomtom import R_MAX, R_MIN
 
-            # Get unique segment IDs from snapshot
-            all_seg_ids = snapshot["segmentId"].tolist()
+            from backend.route import (
+                build_weighted_adjacency,
+                generate_route_options,
+                join_snapshot_and_weight,
+            )
 
-            # Query TomTom for sampled segments (concurrent)
+            # Route once on the unchanged CatBoost snapshot to identify the
+            # road segments that can affect these three alternatives.
+            t_candidate = time.perf_counter()
+            candidate_diagnostics: dict[str, float] = {}
+            t_candidate_join = time.perf_counter()
+            candidate_edges = join_snapshot_and_weight(graph, snapshot)
+            candidate_join_seconds = time.perf_counter() - t_candidate_join
+            t_candidate_adjacency = time.perf_counter()
+            candidate_adjacency = build_weighted_adjacency(candidate_edges)
+            candidate_adjacency_seconds = time.perf_counter() - t_candidate_adjacency
+            candidate_options = generate_route_options(
+                origin_id,
+                dest_id,
+                graph,
+                candidate_adjacency,
+                req.departure_datetime,
+                mode,
+                geometry_store=None,
+                diagnostics=candidate_diagnostics,
+            )
+            candidate_search_seconds = candidate_diagnostics.get("search_seconds", 0.0)
+            candidate_route_seconds = time.perf_counter() - t_candidate
+            candidate_segment_ids = _route_candidate_segment_ids(
+                candidate_options,
+                snapshot_segment_ids,
+            )
+            tomtom_query_limit = _tomtom_route_query_limit(tomtom)
+
+            # Evenly sample route-relevant segments within a four-second rate
+            # budget; the client's limiter still enforces its configured quota.
             t_tomtom = time.perf_counter()
             tomtom_results = tomtom.get_flow_for_segments_concurrent(
-                all_seg_ids,
+                candidate_segment_ids,
                 _segment_midpoints,
-                max_queries=80,
+                max_queries=tomtom_query_limit,
             )
             tomtom_time = time.perf_counter() - t_tomtom
 
@@ -726,20 +1332,29 @@ def post_route(req: RouteRequest):
             traffic_info["query_sampled"] = bool(
                 getattr(tomtom_results, "sampled", False)
             )
-            traffic_info["tomtom_segments_queried"] = min(len(all_seg_ids), 80)
+            traffic_info["tomtom_segments_queried"] = int(
+                getattr(
+                    tomtom_results,
+                    "requested_count",
+                    min(len(candidate_segment_ids), tomtom_query_limit),
+                )
+            )
             traffic_info["tomtom_query_seconds"] = round(tomtom_time, 3)
             traffic_info["tomtom_segments_with_midpoint"] = sum(
-                1 for seg_id in all_seg_ids[:80] if seg_id in _segment_midpoints
+                1
+                for segment_id in candidate_segment_ids[:tomtom_query_limit]
+                if segment_id in _segment_midpoints
             )
-
-            snapshot_segment_ids: set[int] = set()
-            for raw_segment_id in all_seg_ids:
-                try:
-                    segment_id = int(raw_segment_id)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if segment_id == raw_segment_id:
-                    snapshot_segment_ids.add(segment_id)
+            batch_metrics = getattr(tomtom_results, "metrics", {})
+            traffic_info["tomtom_cache_hits"] = int(batch_metrics.get("cache_hits", 0))
+            traffic_info["tomtom_http_requests"] = int(batch_metrics.get("http_requests", 0))
+            traffic_info["tomtom_retries"] = int(batch_metrics.get("retry_count", 0))
+            traffic_info["tomtom_rate_wait_seconds"] = float(
+                batch_metrics.get("rate_wait_seconds", 0.0)
+            )
+            traffic_info["tomtom_http_seconds"] = float(
+                batch_metrics.get("http_seconds", 0.0)
+            )
 
             valid_results = {}
             overrides: dict[int, float] = {}
@@ -805,6 +1420,7 @@ def post_route(req: RouteRequest):
         )
 
         weighted_edges = join_snapshot_and_weight(graph, snapshot)
+        t_join_done = time.perf_counter()
         weighted_adj = build_weighted_adjacency(weighted_edges)
     except GraphLoadError as e:
         raise HTTPException(status_code=500, detail=f"Graph weighting error: {e}")
@@ -812,7 +1428,9 @@ def post_route(req: RouteRequest):
 
     # ── Multi-objective routing on the same graph + traffic snapshot ──
     t_dijk = time.perf_counter()
+    route_generation_timings: dict[str, float] = {}
     try:
+        from backend.road_geometry import RoadGeometryError
         from backend.route import attach_endpoint_connectors, generate_route_options
 
         route_options = generate_route_options(
@@ -822,7 +1440,11 @@ def post_route(req: RouteRequest):
             weighted_adj,
             req.departure_datetime,
             mode,
+            geometry_store=_road_geometry_store,
+            diagnostics=route_generation_timings,
         )
+    except RoadGeometryError as e:
+        raise HTTPException(status_code=500, detail=f"Route geometry error: {e}")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Routing error: {e}")
     t_dijk_done = time.perf_counter()
@@ -862,23 +1484,93 @@ def post_route(req: RouteRequest):
                 "historical prediction used for the remaining segments"
             )
 
-    # ── Energy estimation (if vehicle provided) ──
-    # Compute after routing to keep energy.py independent of route.py
+    # ── Backend-configured energy estimates for every alternative ──
+    # The profile service uses each option's graph-routed distance only; endpoint
+    # connector distances remain excluded from energy consumption and cost.
+    from backend.energy import (
+        TRAVEL_MODE_VEHICLE_CATEGORIES,
+        calculate_energy,
+        energy_estimates_for_distance,
+    )
+
+    energy_estimates_by_route = [
+        energy_estimates_for_distance(option.total_distance_km)
+        for option in route_options
+    ]
     if req.vehicle is not None:
-        from backend.energy import calculate_energy
-        v = req.vehicle
-        primary_distance_km = primary.total_distance_km
+        selected_profile = (req.vehicle.category, req.vehicle.energy_type)
         primary_energy = calculate_energy(
-            energy_type=v.energy_type,
-            efficiency=v.efficiency,
-            energy_price=v.energy_price,
-            battery_capacity_kwh=v.battery_capacity_kwh,
-            distance_km=primary_distance_km,
+            energy_type=req.vehicle.energy_type,
+            efficiency=req.vehicle.efficiency,
+            energy_price=req.vehicle.energy_price,
+            battery_capacity_kwh=req.vehicle.battery_capacity_kwh,
+            distance_km=primary.total_distance_km,
         )
+        primary_energy.update({
+            "vehicle_category": req.vehicle.category,
+            "energy_type": req.vehicle.energy_type,
+            "energy_price_unit": {
+                "petrol": "INR/L",
+                "diesel": "INR/L",
+                "cng": "INR/kg",
+                "electric": "INR/kWh",
+            }[req.vehicle.energy_type],
+            "currency": "INR",
+            "reference_location": None,
+            "estimate_basis": "User-provided values from a legacy API client.",
+            "price_is_live": False,
+            "is_approximate": False,
+        })
+    else:
+        selected_category = TRAVEL_MODE_VEHICLE_CATEGORIES.get(req.travel_mode)
+        selected_profile = (
+            (selected_category, req.energy_type)
+            if selected_category is not None
+            else None
+        )
+        primary_energy = (
+            energy_estimates_by_route[0].get(selected_category, {}).get(req.energy_type)
+            if selected_category is not None
+            else None
+        )
+
+    serialized_route_options = [
+        _serialize_route_option(
+            option,
+            req.vehicle,
+            coverage,
+            option_energy_estimates,
+            selected_profile,
+        )
+        for option, coverage, option_energy_estimates in zip(
+            route_options, route_traffic, energy_estimates_by_route
+        )
+    ]
+    active_category = (
+        req.vehicle.category
+        if req.vehicle is not None
+        else TRAVEL_MODE_VEHICLE_CATEGORIES.get(req.travel_mode)
+    )
+    active_energy_type = (
+        req.vehicle.energy_type if req.vehicle is not None else req.energy_type
+    )
+    energy_profile_metadata = {
+        "travel_mode": req.travel_mode,
+        "vehicle_category": active_category,
+        "energy_type": active_energy_type,
+        "estimate_available": primary_energy is not None,
+        "assumptions": primary_energy,
+        "unavailable_reason": (
+            None
+            if primary_energy is not None
+            else "unsupported_travel_mode"
+            if active_category is None
+            else "backend_default_unavailable"
+        ),
+    }
 
     route_path = primary.path
     route_coords = primary.route_coordinates
-    elapsed = time.perf_counter() - t_start
 
     response = {
         "status": "success",
@@ -928,11 +1620,9 @@ def post_route(req: RouteRequest):
         "route": route_path,
         "route_coordinates": route_coords,
         # ── Multiple route comparison ──
-        "route_options": [
-            _serialize_route_option(option, req.vehicle, coverage)
-            for option, coverage in zip(route_options, route_traffic)
-        ],
-        "request_time_seconds": round(elapsed, 3),
+        "route_options": serialized_route_options,
+        "energy_profile": energy_profile_metadata,
+        "request_time_seconds": 0.0,
         # ── Timing breakdown ──
         "timing_snap_seconds": round(t_snap_done - t_snap, 3),
         "timing_prediction_seconds": round(t_pred_done - t_pred, 3),
@@ -976,11 +1666,58 @@ def post_route(req: RouteRequest):
         "trafficQuerySampled": traffic_info["query_sampled"],
     }
 
-    # ── Top-level energy fields (mirror primary option) ──
-    if req.vehicle is not None:
+    # ── Top-level energy fields mirror the selected primary estimate ──
+    if primary_energy is not None:
         for key, value in primary_energy.items():
             response[key] = value
         response["energy_distance_basis"] = "graph_routed_distance_km"
+
+    # Include route-option serialization into the response dictionary, but not
+    # the ASGI JSON encoding or network transfer measured by the frontend.
+    elapsed = time.perf_counter() - t_start
+    response["request_time_seconds"] = round(elapsed, 3)
+    prediction_timing = snap_info.get("timing", {})
+    _logger.info(
+        "[/route] endpoint_total=%.3fs origin_snap=%.3fs destination_snap=%.3fs "
+        "snap_total=%.3fs prediction=%.3fs (assembly=%.3fs catboost=%.3fs mapping=%.3fs) "
+        "tomtom=%.3fs status=%s candidates=%d query_limit=%d requested=%d matched=%d "
+        "cache_hits=%d http_requests=%d retries=%d rate_wait=%.3fs http=%.3fs "
+        "candidate_routes=%.3fs (join=%.3fs adjacency=%.3fs search=%.3fs) "
+        "final_weight=%.3fs (join=%.3fs adjacency=%.3fs) "
+        "route_generation=%.3fs (search=%.3fs metrics=%.3fs geometry=%.3fs) "
+        "alternatives=%d",
+        elapsed,
+        origin_snap_seconds,
+        destination_snap_seconds,
+        t_snap_done - t_snap,
+        t_pred_done - t_pred,
+        prediction_timing.get("assembly_s", 0.0),
+        prediction_timing.get("predict_s", 0.0),
+        prediction_timing.get("mapping_s", 0.0),
+        traffic_info.get("tomtom_query_seconds", 0.0),
+        traffic_info.get("query_status", "not_configured"),
+        len(candidate_segment_ids),
+        tomtom_query_limit,
+        traffic_info.get("tomtom_segments_queried", 0),
+        traffic_info.get("tomtom_segments_matched", 0),
+        traffic_info.get("tomtom_cache_hits", 0),
+        traffic_info.get("tomtom_http_requests", 0),
+        traffic_info.get("tomtom_retries", 0),
+        traffic_info.get("tomtom_rate_wait_seconds", 0.0),
+        traffic_info.get("tomtom_http_seconds", 0.0),
+        candidate_route_seconds,
+        candidate_join_seconds,
+        candidate_adjacency_seconds,
+        candidate_search_seconds,
+        t_weight_done - t_weight,
+        t_join_done - t_weight,
+        t_weight_done - t_join_done,
+        t_dijk_done - t_dijk,
+        route_generation_timings.get("search_seconds", 0.0),
+        route_generation_timings.get("metrics_seconds", 0.0),
+        route_generation_timings.get("geometry_seconds", 0.0),
+        len(route_options),
+    )
 
     return response
 
@@ -991,7 +1728,11 @@ from starlette.responses import FileResponse
 
 @app.get("/", include_in_schema=False)
 def serve_index():
-    index = _FRONTEND_DIR / "index.html"
+    # The React build is published separately so the preserved legacy entry
+    # point is not overwritten during integration or local builds.
+    index = _FRONTEND_DIR / "react-index.html"
+    if not index.exists():
+        index = _FRONTEND_DIR / "index.html"
     if not index.exists():
         raise HTTPException(status_code=404, detail="Frontend not deployed")
     return FileResponse(str(index))

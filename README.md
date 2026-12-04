@@ -12,6 +12,7 @@ Standard routing treats roads the same at 3 AM and at 6 PM. PredictRoute factors
 - **Live traffic data**: uses the [TomTom](https://developer.tomtom.com/) API to bring in real-time traffic information
 - **Forecast mode**: for dates beyond the available historical data, the mode switches to forecast automatically
 - **Destination search**: search for places in Delhi/NCR using [Photon](https://photon.komoot.io/) geocoding
+- **Nearby places**: discover shops, hospitals, markets, and parking in the visible map area through the backend Geoapify Places integration
 - **Location options**: use your real GPS location or a built-in Delhi demo location (Safdarjung) so you can try the app from anywhere
 - **Input validation**: origins and destinations are snapped to the road network, and locations outside Delhi/NCR return a clear error instead of a wrong route
 - **Deterministic results**: the same request always returns the same route, distance, and ETA
@@ -22,7 +23,7 @@ Standard routing treats roads the same at 3 AM and at 6 PM. PredictRoute factors
 ```
 PredictRoute/
 ├── backend/                  # FastAPI backend (routing + API)
-├── frontend/                 # Web frontend served by the backend
+├── frontend/                 # React + Vite app, tests, and static assets
 ├── main.ipynb                # Notebook for data exploration and modelling
 ├── FIELD_TEST_CHECKLIST.md   # Manual field-testing scenarios
 └── .gitignore
@@ -33,6 +34,7 @@ PredictRoute/
 ### Prerequisites
 
 - Python 3.11 or newer (the pinned backend runtime was tested with CPython 3.11.16)
+- Node.js 20 or newer with npm (React/Vite development and production build)
 - A modern browser (Chrome, Edge, or Firefox)
 
 ### Backend installation
@@ -64,17 +66,44 @@ python -m pip install --upgrade pip
 python -m pip install -r backend/requirements.txt
 ```
 
+### Frontend installation and build
+
+From the repository root, install the lockfile-pinned dependencies, run the
+frontend tests, and build the React application:
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run build
+```
+
+The build creates ignored output under `frontend/build/` and `frontend/assets/`
+and publishes a local `frontend/react-index.html`. FastAPI serves that React
+entry after the build. To use Vite's development server instead, run the
+backend in one terminal and `npm run dev` from `frontend/` in another, then
+open <http://localhost:5173/>. Vite proxies API requests to the backend.
+
 ### Configuration
 
 PredictRoute uses the TomTom API for live traffic data, so you need your own API key:
 
-1. Create an account at [developer.tomtom.com](https://developer.tomtom.com/) and generate an API key.
-2. Provide the key to the backend as an environment variable:
+Create accounts with [TomTom](https://developer.tomtom.com/) and
+[Geoapify](https://www.geoapify.com/) as needed. Keep credentials on the
+backend, preferably in the Git-ignored `backend/.env` file:
 
-   ```bash
-   export TOMTOM_API_KEY="your_key_here"      # macOS / Linux
-   set TOMTOM_API_KEY=your_key_here           # Windows (cmd)
-   ```
+```dotenv
+TOMTOM_API_KEY=your_tomtom_key_here
+GEOAPIFY_API_KEY=your_geoapify_key_here
+```
+
+Environment variables may be used instead. Neither credential is bundled into
+the React application or sent in browser-visible request URLs. The React client
+uses `/api/pois` for viewport discovery and `/api/pois/route` for places along
+a selected route; `/api/nearby` remains available for legacy clients. Without
+a Geoapify key, Photon autocomplete and routing remain available, while
+Geoapify-backed discovery reports that it is not configured. Never place
+provider credentials in frontend files or runtime configuration.
 
 The client paces request starts at **5 requests per second** by default. This
 preserves the previous 200 ms single-request interval; it is an application
@@ -184,7 +213,8 @@ layout, and confirm storage location and capacity before deployment.
 python -m uvicorn backend.api:app --host 127.0.0.1 --port 8000
 ```
 
-Then open <http://localhost:8000/> in your browser.
+After building the frontend as described above, open <http://localhost:8000/>
+in your browser. For live frontend development, use the Vite URL instead.
 
 ### Try it quickly
 
@@ -194,44 +224,31 @@ Then open <http://localhost:8000/> in your browser.
 
 ### Map layers and place details
 
-The map defaults to OpenStreetMap streets. Satellite mode uses the documented
-Esri ArcGIS Basemap Styles `arcgis/imagery` style through Esri Leaflet Vector.
-The pinned Esri Leaflet and vector plugin scripts are loaded from the CDN; the
-plugin supplies Esri attribution in Leaflet.
+The React map defaults to OpenStreetMap streets and offers Esri World Imagery
+satellite tiles. Both layers include provider attribution; satellite requests
+use the public raster tile URL and do not require a browser-side API key. If
+satellite tiles fail, the map returns to Street. Provider terms and usage
+limits apply.
 
-Satellite access needs an ArcGIS public-application API key. Create an API key
-credential with only the `premium:user:basemaps` privilege, set allowed
-referrer/domain URLs for the application, and set an expiration date. This key
-is necessarily visible to browsers: do not put a private credential or the
-Geoapify key here. The committed tree has no frontend build step, so `VITE_*`
-environment variables are not read. Copy `frontend/runtime-config.js.example`
-to `frontend/runtime-config.js` (ignored by Git) and set its key:
+Photon powers destination autocomplete and selection details. Nearby discovery
+uses the backend Geoapify integration, with viewport and selected-route
+corridor endpoints (`/api/pois` and `/api/pois/route`). The earlier bounded
+`/api/nearby` endpoint remains available for legacy clients. The React client
+supports Shops, Hospitals, Markets, and Parking, with debouncing, cancellation,
+result limits, deduplication, and clustering. Place details show coordinates
+and only fields returned by the selected provider; no photo provider is
+integrated, so photos are explicitly unavailable.
 
-```js
-window.PREDICTROUTE_CONFIG = {
-  arcgisApiKey: "YOUR_RESTRICTED_PUBLIC_ARCGIS_KEY"
-};
-```
+Route results compare **Fastest**, **Shortest**, and **Least Congested** options.
+Each option includes its own route geometry, traffic metadata, and fuel/energy
+estimates. Backend defaults provide estimates for the supported car and
+motorcycle profiles; estimates are approximate and use configured Delhi price
+assumptions, not live prices.
 
-If the file/key is absent, Street remains active and selecting Satellite shows
-configuration guidance. If Esri rejects the key, the app falls back to Street.
-The key must be scoped and referrer-restricted in the ArcGIS developer portal;
-rotate it if it is exposed outside the intended application.
-
-Esri pricing currently lists 2,000,000 basemap tiles/month free, then
-$0.15 per 1,000 additional tiles. Satellite browsing consumes tiles, so monitor
-usage and verify current pricing/limits before wider use. OSM attribution stays
-visible in Street mode; Esri Leaflet Vector handles Esri imagery attribution.
-See the [Basemap Styles service](https://developers.arcgis.com/documentation/mapping-and-location-services/mapping/basemaps/arcgis-styles/),
-[basemap usage](https://developers.arcgis.com/documentation/mapping-and-location-services/mapping/basemaps/basemap-usage-styles/),
-[Esri Leaflet Vector basemap API](https://developers.arcgis.com/esri-leaflet/api-reference/esri-leaflet-vector/vector-basemap/),
-and [ArcGIS pricing](https://developers.arcgis.com/pricing/).
-
-Place details use the existing Photon search response only: place name, returned
-place type, display location, and OpenStreetMap object type when present. Photon
-does not return trustworthy business photos, phone numbers, websites, or hours;
-the panel says photos are unavailable rather than showing a generic or
-unverified image. No separate photo provider is integrated.
+The prior vanilla frontend files are retained, but after a successful React
+build FastAPI serves the generated `frontend/react-index.html` entry. That
+entry is generated locally and ignored by Git; the tracked legacy
+`frontend/index.html` is not overwritten by the publisher.
 
 ## Testing
 
@@ -275,10 +292,11 @@ The in-app field-test log:
 ## Tech stack
 
 - **Backend:** Python, FastAPI, Uvicorn
-- **Frontend:** HTML, CSS, JavaScript
-- **Geocoding:** Photon
+- **Frontend:** React, Vite, React Leaflet, and Leaflet
+- **Maps:** OpenStreetMap streets and Esri World Imagery
+- **Place search and discovery:** Photon, Geoapify, and Overpass integrations
 - **Live traffic data:** TomTom API
-- **Modelling and analysis:** Jupyter Notebook
+- **Modelling and analysis:** Python, CatBoost, and Jupyter Notebook
 
 ## Contributing
 

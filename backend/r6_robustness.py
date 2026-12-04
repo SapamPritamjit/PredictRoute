@@ -1,7 +1,7 @@
 """R6 — ROBUSTNESS / STRESS TESTING.
 
-Evaluates the R5 congestion-aware routing advantage across multiple
-independent OD samples.  R6 is evaluation-only: no parameter tuning.
+Evaluates congestion-aware versus distance routing on the later two-day
+holdout across multiple OD samples. R6 is evaluation-only: no parameter tuning.
 
 Seeds used for OD selection:
     R5 original: seed=42
@@ -27,7 +27,24 @@ from route import (
 )
 from predict_snapshot import ServingStack, predict_snapshot
 
-EVAL_DIR = "cleaned/evaluation"
+try:
+    from .evaluation_integrity import (
+        HOLDOUT_DATES,
+        make_evaluation_timestamps,
+        route_overlap_details,
+        two_way_cluster_bootstrap_ci,
+        win_loss_tie_summary,
+    )
+except ImportError:  # direct execution with backend/ on sys.path
+    from evaluation_integrity import (
+        HOLDOUT_DATES,
+        make_evaluation_timestamps,
+        route_overlap_details,
+        two_way_cluster_bootstrap_ci,
+        win_loss_tie_summary,
+    )
+
+EVAL_DIR = "cleaned/evaluation/corrected"
 R6_SEEDS = [42, 123, 456, 789, 2024]
 N_OD_PAIRS = 100
 TIMESTAMP_SEED = 123
@@ -147,20 +164,8 @@ def select_od_pairs(graph, n=100, seed=42):
 
 
 def select_timestamps():
-    dates = [
-        ("2024-08-12", "Mon", False), ("2024-08-14", "Wed", False),
-        ("2024-08-15", "Thu", True), ("2024-08-16", "Fri", False),
-        ("2024-08-17", "Sat", False), ("2024-08-26", "Mon", True),
-    ]
-    hours = [3, 8, 12, 17, 22]
-    ts = []
-    for d, dn, f in dates:
-        for h in hours:
-            p = ("morning" if 7 <= h <= 10 else "midday" if h <= 16
-                 else "evening_rush" if h <= 21 else "night")
-            ts.append({"dt": f"{d} {h:02d}:00", "date": d, "hour": h,
-                        "day": dn, "we": dn in ("Sat", "Sun"), "fest": f, "period": p})
-    return ts
+    """Use only the later notebook test dates; historical selectors stay in reports."""
+    return make_evaluation_timestamps(HOLDOUT_DATES)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -308,10 +313,10 @@ def evaluate_od_set(graph, gt, raw_adj, edge_arrays, dist_wt,
                 imp_pct = (imp_s / d_true * 100) if d_true > 0 else 0.0
                 winner = "congestion" if imp_s > 0.01 else ("distance" if imp_s < -0.01 else "tie")
 
-                segs_a = set(edge_arrays["segment_id"][ek] for ek in c_keys)
-                segs_b = set(edge_arrays["segment_id"][ek] for ek in d_keys)
-                shared = segs_a & segs_b
-                shared_pct = len(shared) / max(len(segs_a) | len(segs_b), 1) * 100
+                segs_a = set(int(edge_arrays["segment_id"][ek]) for ek in c_keys)
+                segs_b = set(int(edge_arrays["segment_id"][ek]) for ek in d_keys)
+                overlap = route_overlap_details(segs_a, segs_b)
+                shared_pct = overlap["shared_pct"]
 
                 c_pred = sum(cong_wt.get(ek, 0) for ek in c_keys)
                 d_pred = sum(dist_wt.get(ek, 0) for ek in d_keys)
@@ -335,6 +340,11 @@ def evaluate_od_set(graph, gt, raw_adj, edge_arrays, dist_wt,
                     "improvement_percent": round(imp_pct, 2),
                     "winner": winner,
                     "shared_edge_pct": round(shared_pct, 1),
+                    "shared_segment_jaccard_pct": round(shared_pct, 1),
+                    "shared_segment_count": overlap["shared_count"],
+                    "route_union_segment_count": overlap["union_count"],
+                    "congestion_route_segment_ids": json.dumps(overlap["route_a_segments"]),
+                    "distance_route_segment_ids": json.dumps(overlap["route_b_segments"]),
                 })
             except ValueError as e:
                 r["validity"] = "invalid"
@@ -379,11 +389,11 @@ def r6_3_evaluate_all(graph, gt, raw_adj, edge_arrays, dist_wt,
 def compute_seed_stats(rdf):
     """Compute statistics for one seed's results."""
     vdf = rdf[rdf["validity"] == "valid"]
-    n_cw = (vdf["winner"] == "congestion").sum()
-    n_dw = (vdf["winner"] == "distance").sum()
-    n_tie = (vdf["winner"] == "tie").sum()
-    nt = n_cw + n_dw
-    wr = n_cw / nt * 100 if nt else 0
+    win_summary = win_loss_tie_summary(vdf["winner"])
+    n_cw = win_summary["wins"]
+    n_dw = win_summary["losses"]
+    n_tie = win_summary["ties"]
+    wr = win_summary["win_rate_pct"]
     imp = vdf["improvement_percent"]
     deltas = vdf["distance_route_true_time_s"] - vdf["congestion_route_true_time_s"]
     ts_saved = vdf["improvement_seconds"].sum()
@@ -431,11 +441,11 @@ def r6_4_aggregate(all_results):
     agg_df = pd.concat(all_results.values(), ignore_index=True)
     vdf = agg_df[agg_df["validity"] == "valid"]
 
-    n_cw = (vdf["winner"] == "congestion").sum()
-    n_dw = (vdf["winner"] == "distance").sum()
-    n_tie = (vdf["winner"] == "tie").sum()
-    nt = n_cw + n_dw
-    wr = n_cw / nt * 100 if nt else 0
+    win_summary = win_loss_tie_summary(vdf["winner"])
+    n_cw = win_summary["wins"]
+    n_dw = win_summary["losses"]
+    n_tie = win_summary["ties"]
+    wr = win_summary["win_rate_pct"]
     imp = vdf["improvement_percent"]
     deltas = vdf["distance_route_true_time_s"] - vdf["congestion_route_true_time_s"]
     ts_saved = vdf["improvement_seconds"].sum()
@@ -470,33 +480,48 @@ def r6_5_confidence_intervals(vdf):
     print("  R6.5 — CONFIDENCE INTERVALS")
     print("=" * 70)
 
-    deltas = (vdf["distance_route_true_time_s"] - vdf["congestion_route_true_time_s"]).values
-    rng = np.random.RandomState(42)
-
-    # Mean improvement CI
-    boot_means = [np.mean(rng.choice(deltas, len(deltas), replace=True))
-                  for _ in range(BOOTSTRAP_N)]
-    ci_mean_lo, ci_mean_hi = np.percentile(boot_means, [2.5, 97.5])
-    print(f"  Mean delta: {np.mean(deltas):.2f}s")
-    print(f"  Bootstrap 95% CI (mean delta): [{ci_mean_lo:.2f}, {ci_mean_hi:.2f}]")
-
-    # Win rate CI
     vdf_valid = vdf[vdf["validity"] == "valid"]
-    winners = (vdf_valid["winner"] == "congestion").values.astype(float)
-    boot_wr = [np.mean(rng.choice(winners, len(winners), replace=True)) * 100
-               for _ in range(BOOTSTRAP_N)]
-    wr_point = np.mean(winners) * 100
-    ci_wr_lo, ci_wr_hi = np.percentile(boot_wr, [2.5, 97.5])
-    print(f"  Win rate: {wr_point:.2f}%")
-    print(f"  Bootstrap 95% CI (win rate): [{ci_wr_lo:.2f}%, {ci_wr_hi:.2f}%]")
+    deltas = (vdf_valid["distance_route_true_time_s"]
+              - vdf_valid["congestion_route_true_time_s"]).to_numpy(dtype=float)
+    od_clusters = list(zip(vdf_valid["origin_node"].astype(int),
+                           vdf_valid["destination_node"].astype(int)))
+    delta_ci = two_way_cluster_bootstrap_ci(
+        deltas, vdf_valid["date"].tolist(), od_clusters,
+        n_bootstrap=BOOTSTRAP_N, seed=42,
+        cluster_a_name="date", cluster_b_name="OD-pair",
+    )
+    ci_mean_lo, ci_mean_hi = delta_ci["ci"]
+
+    non_tied = vdf_valid[vdf_valid["winner"] != "tie"]
+    win_values = (non_tied["winner"] == "congestion").to_numpy(dtype=float)
+    win_ci = two_way_cluster_bootstrap_ci(
+        win_values,
+        non_tied["date"].tolist(),
+        list(zip(non_tied["origin_node"].astype(int),
+                 non_tied["destination_node"].astype(int))),
+        n_bootstrap=BOOTSTRAP_N, seed=43,
+        cluster_a_name="date", cluster_b_name="OD-pair",
+    )
+    wr_point = 100.0 * float(win_values.mean()) if len(win_values) else 0.0
+    ci_wr_lo, ci_wr_hi = [100.0 * value for value in win_ci["ci"]]
+    print(f"  Mean proxy-cost delta: {np.mean(deltas):.2f}s")
+    print(f"  Two-way date/OD bootstrap 95% CI: [{ci_mean_lo:.2f}, {ci_mean_hi:.2f}]")
+    print(f"  Non-tie win rate: {wr_point:.2f}% (ties={int((vdf_valid['winner'] == 'tie').sum())})")
+    print(f"  Non-tie win-rate 95% CI: [{ci_wr_lo:.2f}%, {ci_wr_hi:.2f}%]")
 
     ci = {
         "mean_delta_point_s": round(float(np.mean(deltas)), 2),
         "mean_delta_ci95": [round(float(ci_mean_lo), 2), round(float(ci_mean_hi), 2)],
         "win_rate_point_pct": round(float(wr_point), 2),
         "win_rate_ci95_pct": [round(float(ci_wr_lo), 2), round(float(ci_wr_hi), 2)],
+        "win_rate_ties_excluded": int((vdf_valid["winner"] == "tie").sum()),
         "bootstrap_n": BOOTSTRAP_N,
         "bootstrap_seed": 42,
+        "bootstrap_method": delta_ci["method"],
+        "temporal_clusters": int(vdf_valid["date"].nunique()),
+        "timestamp_clusters": int(vdf_valid["timestamp"].nunique()),
+        "od_clusters": int(len(set(od_clusters))),
+        "inference_note": "only two evaluation dates; cluster intervals are descriptive and not reliable population inference",
     }
     return ci
 
@@ -668,10 +693,15 @@ def r6_9_weekday_weekend(vdf):
         nt = n_cw + n_dw
         wr = n_cw / nt * 100 if nt else 0
 
-        rng = np.random.RandomState(42)
-        boot = [np.mean(rng.choice(deltas.values, len(deltas), replace=True))
-                for _ in range(BOOTSTRAP_N)]
-        ci_lo, ci_hi = np.percentile(boot, [2.5, 97.5])
+        date_od_ci = two_way_cluster_bootstrap_ci(
+            deltas.to_numpy(dtype=float),
+            sub["date"].tolist(),
+            list(zip(sub["origin_node"].astype(int),
+                     sub["destination_node"].astype(int))),
+            n_bootstrap=BOOTSTRAP_N, seed=42,
+            cluster_a_name="date", cluster_b_name="OD-pair",
+        )
+        ci_lo, ci_hi = date_od_ci["ci"]
 
         ww_stats[label] = {
             "cases": len(sub),
@@ -680,6 +710,9 @@ def r6_9_weekday_weekend(vdf):
             "median_improvement_pct": round(float(si.median()), 2),
             "mean_delta_s": round(float(deltas.mean()), 2),
             "bootstrap_95ci": [round(float(ci_lo), 2), round(float(ci_hi), 2)],
+            "bootstrap_method": date_od_ci["method"],
+            "temporal_clusters": int(sub["date"].nunique()),
+            "od_clusters": int(sub[["origin_node", "destination_node"]].drop_duplicates().shape[0]),
         }
         s = ww_stats[label]
         print(f"\n  {label:10s} ({s['cases']:5d} cases):")
@@ -967,8 +1000,8 @@ def r6_15_counterfactual(vdf):
         print(f"\n  {label} (improvement: {ex['improvement_pct']:+.2f}%):")
         d = ex["distance_route"]
         c = ex["congestion_route"]
-        print(f"    Shortest-distance: {d['distance_km']:.1f}km, {d['true_time_s']:.1f}s true time")
-        print(f"    Congestion-aware:  {c['distance_km']:.1f}km, {c['true_time_s']:.1f}s true time")
+        print(f"    Shortest-distance: {d['distance_km']:.1f}km, {d['true_time_s']:.1f}s proxy cost")
+        print(f"    Congestion-aware:  {c['distance_km']:.1f}km, {c['true_time_s']:.1f}s proxy cost")
         print(f"    Mean ratio: {c['mean_ratio']:.3f}, Max ratio: {c['max_ratio']:.3f}")
         print(f"    Route overlap: {ex['shared_edge_pct']:.1f}%")
 
@@ -1036,16 +1069,16 @@ def r6_17_comparison_table(r5_summary, all_results, agg):
 
     rows = []
 
-    # R5 original
+    # Corrected R5 on the same later holdout.
     rows.append({
-        "label": "R5 original",
+        "label": "R5 corrected holdout",
         "cases": r5_summary["n_valid"],
         "win_rate_pct": r5_summary["win_rate_pct"],
         "mean_improvement_pct": r5_summary["mean_improvement_pct"],
         "median_improvement_pct": r5_summary["median_improvement_pct"],
         "p10_pct": r5_summary["p10_improvement_pct"],
         "p90_pct": r5_summary["p90_improvement_pct"],
-        "worse_gt10": r5_summary.get("n_invalid", 0),  # approx
+        "worse_gt10": r5_summary.get("substantially_worse_gt10", 0),
     })
 
     # Per-seed
@@ -1119,7 +1152,7 @@ def r6_19_save_artifacts(all_results, agg, per_seed, ci, loss_df,
         "distance_bins": dist_stats,
         "prediction_stats": pred_stats,
         "outlier_analysis": outlier_stats,
-        "r5_original": {
+        "r5_corrected_holdout": {
             "win_rate_pct": r5_summary["win_rate_pct"],
             "mean_improvement_pct": r5_summary["mean_improvement_pct"],
             "median_improvement_pct": r5_summary["median_improvement_pct"],
@@ -1127,25 +1160,43 @@ def r6_19_save_artifacts(all_results, agg, per_seed, ci, loss_df,
         },
         "comparison_table": comparison_rows,
     }
+    summary["evaluation_period"] = {
+        "dates": list(HOLDOUT_DATES),
+        "timestamps": len(select_timestamps()),
+        "training_dates": ["2024-08-11", "2024-08-24"],
+        "validation_dates": ["2024-08-25", "2024-08-28"],
+        "confidence_interval_temporal_clusters": int(agg_df.loc[
+            agg_df["validity"] == "valid", "date"
+        ].nunique()),
+        "inference_note": "two holdout dates cannot support reliable broad temporal generalization",
+    }
     with open(f"{EVAL_DIR}/r6_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"  Saved: r6_summary.json")
 
     # r6_metadata.json
     metadata = {
-        "r6_version": "1.0",
+        "r6_version": "2.0-corrected-holdout",
         "seeds": R6_SEEDS,
         "n_od_pairs_per_seed": N_OD_PAIRS,
-        "n_timestamps": 30,
+        "n_timestamps": len(select_timestamps()),
+        "evaluation_dates": list(HOLDOUT_DATES),
+        "evaluation_hours": sorted({row["hour"] for row in select_timestamps()}),
+        "training_dates": ["2024-08-11", "2024-08-24"],
+        "validation_dates": ["2024-08-25", "2024-08-28"],
+        "evaluation_period_is_disjoint_from_training_and_validation": True,
+        "historical_results_preserved_at": "cleaned/evaluation/r6_*.csv and r6_*.json",
         "timestamp_seed": TIMESTAMP_SEED,
         "od_selection": "SCC nodes with degree >= 2, np.random.RandomState(seed)",
-        "evaluation_methodology": "identical to R5 — congestion-aware Dijkstra vs shortest-distance Dijkstra, scored with true observed ratios",
+        "evaluation_methodology": "congestion-aware Dijkstra vs shortest-distance Dijkstra on frozen replay snapshots; scored using held-out probe-density proxy ratios",
         "model_version": "catboost_model.pkl (R2 champion, R8 locked)",
         "graph_version": "R1 graph — 18916 nodes, 42700 edges, 18865 SCC",
         "R_MIN": R_MIN,
         "C0": C0,
         "gt_source": "engineered_causal.parquet.congestion_ratio",
-        "leakage": "ground truth scoring only",
+        "leakage": "held-out labels are scoring-only; test features use only observations before each timestamp",
+        "route_overlap": "segment-ID Jaccard overlap: 100 * |A intersection B| / |A union B|",
+        "score_interpretation": "probe-density proxy-derived route cost; not actual travel-time accuracy",
         "bootstrap_n": BOOTSTRAP_N,
         "total_trips_evaluated": int(agg["total_cases"]),
     }
@@ -1258,30 +1309,29 @@ def run_r6():
     print("  R6 FINAL VERDICT")
     print("=" * 70)
     print(f"  Total trips evaluated: {agg['total_cases']}")
-    print(f"  Overall win rate: {agg['overall_win_rate_pct']:.1f}%")
-    print(f"  Overall mean improvement: {agg['overall_mean_improvement_pct']:.2f}%")
-    print(f"  Overall median improvement: {agg['overall_median_improvement_pct']:.2f}%")
-    print(f"  95% CI (mean delta): {ci['mean_delta_ci95']}")
-    print(f"  95% CI (win rate): {ci['win_rate_ci95_pct']}")
-    print(f"  Total time saved: {agg['overall_total_time_saved_s']:.0f}s "
-          f"({agg['overall_total_time_saved_s']/3600:.1f}h)")
+    print(f"  Overall non-tie win rate: {agg['overall_win_rate_pct']:.1f}%")
+    print(f"  Overall mean proxy-cost improvement: {agg['overall_mean_improvement_pct']:.2f}%")
+    print(f"  Overall median proxy-cost improvement: {agg['overall_median_improvement_pct']:.2f}%")
+    print(f"  95% CI (mean proxy-cost delta): {ci['mean_delta_ci95']}")
+    print(f"  95% CI (non-tie win rate): {ci['win_rate_ci95_pct']}")
+    print(f"  Aggregate proxy-cost reduction: {agg['overall_total_time_saved_s']:.0f}s "
+          f"(not observed travel-time savings)")
     print(f"  Total eval time: {total_time:.0f}s")
 
-    # Verdict
+    # Two dates are not enough to claim temporal generalization, regardless
+    # of how many OD pairs are sampled within those dates.
     wr = agg["overall_win_rate_pct"]
     mi = agg["overall_mean_improvement_pct"]
-    ci_lo = ci["mean_delta_ci95"][0]
 
     if not r5_ok:
-        verdict = "R6 BLOCKED — ROBUSTNESS EVALUATION INVALID"
-    elif wr > 50 and mi > 0 and ci_lo > 0:
-        verdict = "R6 PASSED — ROUTING ADVANTAGE ROBUST ACROSS INDEPENDENT OD SAMPLES"
+        verdict = "R6 BLOCKED — CORRECTED R5 HOLDOUT COULD NOT BE REPRODUCED"
     elif wr > 50 and mi > 0:
-        verdict = "R6 PASSED — ROUTING ADVANTAGE EXISTS BUT HAS MATERIAL VARIABILITY"
+        verdict = "R6 COMPLETE — PROXY-COST ADVANTAGE IN THIS TWO-DAY HOLDOUT ONLY"
     else:
-        verdict = "R6 PASSED — ORIGINAL R5 ADVANTAGE DOES NOT GENERALIZE"
+        verdict = "R6 COMPLETE — PROXY-COST ADVANTAGE NOT ESTABLISHED IN THIS HOLDOUT"
 
     print(f"\n  {verdict}")
+    print("  Probe-density proxy scores are not actual travel-time accuracy.")
     print(f"\n  Elapsed: {total_time:.0f}s")
 
     return verdict

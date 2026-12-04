@@ -580,6 +580,39 @@ class TestConcurrentSegments:
                 assert seg_id in result
                 assert isinstance(result[seg_id], FlowSegment)
 
+    def test_batch_metrics_include_http_retries_and_segment_cache_hits(
+        self, sample_flow_response, sample_midpoints
+    ):
+        client = TomTomClient(
+            api_key="test-key",
+            requests_per_second=1e12,
+            max_retries=1,
+            batch_timeout=2.0,
+        )
+        responses = [
+            _response(429, headers={"Retry-After": "0"}),
+            _response(200, sample_flow_response),
+            _response(200, sample_flow_response),
+        ]
+        try:
+            with patch.object(client._get_client(), "get", side_effect=responses) as mock_get:
+                first = client.get_flow_for_segments_concurrent(
+                    [1001, 1002], sample_midpoints, max_queries=10
+                )
+                second = client.get_flow_for_segments_concurrent(
+                    [1001, 1002], sample_midpoints, max_queries=10
+                )
+            assert len(first) == 2
+            assert first.metrics["http_requests"] == 3
+            assert first.metrics["retry_count"] == 1
+            assert first.metrics["cache_hits"] == 0
+            assert second.metrics["http_requests"] == 0
+            assert second.metrics["uncached_count"] == 0
+            assert second.metrics["cache_hits"] == 2
+            assert mock_get.call_count == 3
+        finally:
+            client.close()
+
     def test_concurrent_respects_max_queries(self, client, sample_flow_response):
         midpoints = {i: (28.6 + i * 0.001, 77.2 + i * 0.001) for i in range(200)}
         seg_ids = list(range(200))
@@ -855,6 +888,31 @@ class TestTomTomReliability:
 
         assert mock_get.call_count == 3  # initial request plus two retries
         client.close()
+
+    def test_circuit_breaker_recovers_after_cooldown(self):
+        clock = _ControlledClock()
+        client = TomTomClient(
+            api_key="test-key",
+            requests_per_second=1e12,
+            circuit_breaker_reset_seconds=30.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        for _ in range(client.CIRCUIT_BREAKER_THRESHOLD):
+            client._record_failure()
+        assert client._circuit_open is True
+        assert client.get_flow_for_point(28.61, 77.21) is None
+
+        clock.advance_to(30.0)
+        http_client = MagicMock()
+        http_client.get.return_value = _response(200)
+        with patch.object(client, "_get_client", return_value=http_client):
+            result = client.get_flow_for_point(28.61, 77.21)
+
+        assert result is not None
+        assert client._circuit_open is False
+        assert client._consecutive_failures == 0
+        http_client.get.assert_called_once()
 
     @pytest.mark.parametrize(
         "timeout_error",

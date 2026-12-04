@@ -1,0 +1,8 @@
+name: predictroute
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.16
+  - pip
+  - pip:
+      - -r backend/requirements-dev.txt

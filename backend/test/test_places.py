@@ -18,6 +18,8 @@ from backend.places import (
     MAX_QUERY_LENGTH,
     DEFAULT_LIMIT,
     PhotonProvider,
+    PhotonProviderError,
+    PhotonTimeoutError,
     PlaceResult,
     _RateLimiter,
     _TTLCache,
@@ -119,13 +121,13 @@ class TestNormalisation:
         results = PhotonProvider._normalise(PHOTON_EMPTY)
         assert results == []
 
-    def test_malformed_response(self):
-        results = PhotonProvider._normalise(PHOTON_MALFORMED)
-        assert results == []
+    def test_malformed_response_is_not_an_empty_search(self):
+        with pytest.raises(PhotonProviderError, match="invalid search response"):
+            PhotonProvider._normalise(PHOTON_MALFORMED)
 
-    def test_missing_coordinates(self):
-        results = PhotonProvider._normalise(PHOTON_MISSING_COORDS)
-        assert len(results) == 0
+    def test_missing_coordinates_are_not_an_empty_search(self):
+        with pytest.raises(PhotonProviderError, match="no valid search results"):
+            PhotonProvider._normalise(PHOTON_MISSING_COORDS)
 
     def test_place_result_is_frozen(self):
         r = PlaceResult(
@@ -266,32 +268,32 @@ class TestPhotonProviderSearch:
             assert "lat" not in call_params
             assert "lon" not in call_params
 
-    def test_timeout_returns_empty(self):
+    def test_timeout_raises_provider_timeout(self):
         provider = _make_provider()
         with patch.object(
             provider._client, "get", side_effect=httpx.TimeoutException("timeout")
         ):
-            results = provider.search("Delhi")
-        assert results == []
+            with pytest.raises(PhotonTimeoutError, match="timed out"):
+                provider.search("Delhi")
 
-    def test_http_error_returns_empty(self):
+    def test_http_error_raises_provider_error(self):
         provider = _make_provider()
         resp = MagicMock()
         resp.raise_for_status.side_effect = httpx.HTTPStatusError(
             "500", request=MagicMock(), response=MagicMock(status_code=500)
         )
         with patch.object(provider._client, "get", return_value=resp):
-            results = provider.search("Delhi")
-        assert results == []
+            with pytest.raises(PhotonProviderError, match="HTTP 500"):
+                provider.search("Delhi")
 
-    def test_network_error_returns_empty(self):
+    def test_network_error_raises_provider_error(self):
         provider = _make_provider()
         with patch.object(
             provider._client, "get",
             side_effect=httpx.RequestError("network down"),
         ):
-            results = provider.search("Delhi")
-        assert results == []
+            with pytest.raises(PhotonProviderError, match="request failed"):
+                provider.search("Delhi")
 
     def test_malformed_json_returns_empty(self):
         provider = _make_provider()
@@ -300,8 +302,8 @@ class TestPhotonProviderSearch:
         mock_resp.json.side_effect = ValueError("bad json")
 
         with patch.object(provider._client, "get", return_value=mock_resp):
-            results = provider.search("Delhi")
-        assert results == []
+            with pytest.raises(PhotonProviderError, match="invalid JSON"):
+                provider.search("Delhi")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -414,6 +416,45 @@ class TestPlacesEndpoint:
         finally:
             api_mod._provider = original_provider
 
+    def test_empty_provider_results_remain_a_successful_empty_search(self):
+        from backend import api as api_mod
+        original_provider = api_mod._provider
+        mock_provider = MagicMock()
+        mock_provider.search.return_value = []
+        api_mod._provider = mock_provider
+        try:
+            response = self.client.get("/api/places?q=NoSuchPlace")
+            assert response.status_code == 200
+            assert response.json()["count"] == 0
+        finally:
+            api_mod._provider = original_provider
+
+    def test_photon_timeout_returns_504(self):
+        from backend import api as api_mod
+        original_provider = api_mod._provider
+        mock_provider = MagicMock()
+        mock_provider.search.side_effect = PhotonTimeoutError("Photon search timed out")
+        api_mod._provider = mock_provider
+        try:
+            response = self.client.get("/api/places?q=Delhi")
+            assert response.status_code == 504
+            assert "timed out" in response.json()["detail"]
+        finally:
+            api_mod._provider = original_provider
+
+    def test_photon_provider_failure_returns_502(self):
+        from backend import api as api_mod
+        original_provider = api_mod._provider
+        mock_provider = MagicMock()
+        mock_provider.search.side_effect = PhotonProviderError("Photon request failed")
+        api_mod._provider = mock_provider
+        try:
+            response = self.client.get("/api/places?q=Delhi")
+            assert response.status_code == 502
+            assert "provider error" in response.json()["detail"].lower()
+        finally:
+            api_mod._provider = original_provider
+
     def test_provider_error_returns_502(self):
         from backend import api as api_mod
         original_provider = api_mod._provider
@@ -428,3 +469,52 @@ class TestPlacesEndpoint:
             assert "provider" in r.json()["detail"].lower()
         finally:
             api_mod._provider = original_provider
+
+
+class TestProviderLifespan:
+    def test_lifespan_closes_all_shared_http_clients(self, monkeypatch):
+        import asyncio
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        import backend.api as api_mod
+        import backend.artifact_paths as artifact_paths
+        import backend.artifact_validation as artifact_validation
+        import backend.predict_snapshot as prediction_mod
+        import backend.route as route_mod
+
+        root = Path("provider-lifespan-cleanup-test")
+        tomtom = MagicMock(available=False)
+        photon = MagicMock()
+        poi = MagicMock()
+        monkeypatch.setattr(artifact_paths, "resolve_artifact_root", lambda: root)
+        monkeypatch.setattr(
+            artifact_validation,
+            "validate_artifacts",
+            lambda _root: SimpleNamespace(optional_missing=(), optional_issues=()),
+        )
+        monkeypatch.setattr(route_mod, "load_graph", lambda: object())
+        monkeypatch.setattr(prediction_mod, "ServingStack", lambda: object())
+        monkeypatch.setattr(api_mod, "_build_segment_midpoints", lambda _graph: {})
+        monkeypatch.setattr(api_mod, "_tomtom_client_factory", lambda: tomtom)
+        monkeypatch.setattr(api_mod, "_provider", photon)
+        monkeypatch.setattr(api_mod, "_poi_provider", poi)
+        monkeypatch.setattr(api_mod, "_artifact_validation_reports", {})
+        monkeypatch.setattr(api_mod, "_graph", None)
+        monkeypatch.setattr(api_mod, "_stack", None)
+        monkeypatch.setattr(api_mod, "_segment_midpoints", {})
+
+        async def exercise_lifespan():
+            async with api_mod._lifespan(api_mod.app):
+                assert api_mod._tomtom_client is tomtom
+                assert api_mod._provider is photon
+                assert api_mod._poi_provider is poi
+
+        asyncio.run(exercise_lifespan())
+
+        tomtom.close.assert_called_once()
+        photon.close.assert_called_once()
+        poi.close.assert_called_once()
+        assert api_mod._tomtom_client is None
+        assert api_mod._provider is None
+        assert api_mod._poi_provider is None

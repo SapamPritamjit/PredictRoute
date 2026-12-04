@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -22,6 +23,27 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+
+def parse_photon_bbox(value: str | None) -> tuple[float, float, float, float] | None:
+    """Parse a Photon bbox in minLon,minLat,maxLon,maxLat order."""
+    if value is None:
+        return None
+    try:
+        coordinates = tuple(float(part.strip()) for part in value.split(","))
+    except (TypeError, ValueError):
+        raise ValueError("bbox must contain four numeric coordinates") from None
+    if len(coordinates) != 4 or not all(math.isfinite(coordinate) for coordinate in coordinates):
+        raise ValueError("bbox must contain four finite coordinates")
+
+    min_lon, min_lat, max_lon, max_lat = coordinates
+    if (
+        not -180 <= min_lon < max_lon <= 180
+        or not -90 <= min_lat < max_lat <= 90
+    ):
+        raise ValueError("bbox must be ordered minLon,minLat,maxLon,maxLat within geographic limits")
+    return coordinates
+
+
 # ── Limits ──────────────────────────────────────────────────────
 MAX_QUERY_LENGTH = 200
 MIN_LIMIT = 1
@@ -31,6 +53,14 @@ UPSTREAM_TIMEOUT_S = 5.0
 REQUEST_INTERVAL_S = 1.1  # respect 1 req/s public server policy
 CACHE_TTL_S = 3600.0  # 1 hour
 MAX_CACHE_ENTRIES = 512
+
+
+class PhotonProviderError(RuntimeError):
+    """Raised when Photon cannot provide a valid search response."""
+
+
+class PhotonTimeoutError(PhotonProviderError):
+    """Raised when Photon does not respond before the configured timeout."""
 
 
 # ── Normalised result ───────────────────────────────────────────
@@ -54,6 +84,7 @@ class PlaceSearchProvider(ABC):
         lat: float | None = None,
         lon: float | None = None,
         limit: int = DEFAULT_LIMIT,
+        bbox: tuple[float, float, float, float] | None = None,
     ) -> list[PlaceResult]:
         ...
 
@@ -84,12 +115,26 @@ class _TTLCache:
         self._store: dict[str, tuple[float, list[PlaceResult]]] = {}
         self._lock = threading.Lock()
 
-    def _key(self, query: str, lat: float | None, lon: float | None, limit: int) -> str:
-        raw = f"{query}|{lat}|{lon}|{limit}"
+    def _key(
+        self,
+        query: str,
+        lat: float | None,
+        lon: float | None,
+        limit: int,
+        bbox: tuple[float, float, float, float] | None = None,
+    ) -> str:
+        raw = f"{query}|{lat}|{lon}|{limit}|{bbox}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
-    def get(self, query: str, lat: float | None, lon: float | None, limit: int):
-        k = self._key(query, lat, lon, limit)
+    def get(
+        self,
+        query: str,
+        lat: float | None,
+        lon: float | None,
+        limit: int,
+        bbox: tuple[float, float, float, float] | None = None,
+    ):
+        k = self._key(query, lat, lon, limit, bbox)
         with self._lock:
             entry = self._store.get(k)
             if entry is None:
@@ -100,9 +145,16 @@ class _TTLCache:
                 return None
             return results
 
-    def put(self, query: str, lat: float | None, lon: float | None, limit: int,
-            results: list[PlaceResult]):
-        k = self._key(query, lat, lon, limit)
+    def put(
+        self,
+        query: str,
+        lat: float | None,
+        lon: float | None,
+        limit: int,
+        results: list[PlaceResult],
+        bbox: tuple[float, float, float, float] | None = None,
+    ):
+        k = self._key(query, lat, lon, limit, bbox)
         with self._lock:
             if len(self._store) >= self._max:
                 oldest_key = min(self._store, key=lambda k2: self._store[k2][0])
@@ -141,6 +193,7 @@ class PhotonProvider(PlaceSearchProvider):
         lat: float | None = None,
         lon: float | None = None,
         limit: int = DEFAULT_LIMIT,
+        bbox: tuple[float, float, float, float] | None = None,
     ) -> list[PlaceResult]:
         query = query.strip()
         if not query or len(query) > MAX_QUERY_LENGTH:
@@ -148,7 +201,7 @@ class PhotonProvider(PlaceSearchProvider):
 
         limit = max(MIN_LIMIT, min(limit, MAX_LIMIT))
 
-        cached = self._cache.get(query, lat, lon, limit)
+        cached = self._cache.get(query, lat, lon, limit, bbox)
         if cached is not None:
             return cached
 
@@ -158,28 +211,32 @@ class PhotonProvider(PlaceSearchProvider):
         if lat is not None and lon is not None:
             params["lat"] = round(lat, 4)
             params["lon"] = round(lon, 4)
+        if bbox is not None:
+            params["bbox"] = ",".join(str(round(coordinate, 6)) for coordinate in bbox)
 
         try:
             resp = self._client.get(f"{self._base_url}/api/", params=params)
             resp.raise_for_status()
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
             logger.warning("Photon timeout for query=%s", query)
-            return []
+            raise PhotonTimeoutError("Photon search timed out") from exc
         except httpx.HTTPStatusError as exc:
             logger.warning("Photon HTTP %s for query=%s", exc.response.status_code, query)
-            return []
+            raise PhotonProviderError(
+                f"Photon returned HTTP {exc.response.status_code}"
+            ) from exc
         except httpx.RequestError as exc:
             logger.warning("Photon request error for query=%s: %s", query, exc)
-            return []
+            raise PhotonProviderError("Photon request failed") from exc
 
         try:
             data = resp.json()
-        except Exception:
+        except Exception as exc:
             logger.warning("Photon invalid JSON for query=%s", query)
-            return []
+            raise PhotonProviderError("Photon returned invalid JSON") from exc
 
         results = self._normalise(data)
-        self._cache.put(query, lat, lon, limit, results)
+        self._cache.put(query, lat, lon, limit, results, bbox)
         return results
 
     def close(self):
@@ -189,37 +246,66 @@ class PhotonProvider(PlaceSearchProvider):
     @staticmethod
     def _normalise(data: dict) -> list[PlaceResult]:
         """Convert Photon GeoJSON features to PlaceResult list."""
-        features = data.get("features", [])
+        if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+            raise PhotonProviderError("Photon returned an invalid search response")
+        features = data["features"]
         results: list[PlaceResult] = []
-        for feat in features:
-            props = feat.get("properties", {})
-            geom = feat.get("geometry", {})
-            coords = geom.get("coordinates")
-            if not coords or len(coords) < 2:
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+            properties = feature.get("properties", {})
+            geometry = feature.get("geometry", {})
+            if not isinstance(properties, dict) or not isinstance(geometry, dict):
+                continue
+            coordinates = geometry.get("coordinates")
+            if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 2:
+                continue
+            if isinstance(coordinates[0], bool) or isinstance(coordinates[1], bool):
+                continue
+            try:
+                longitude = float(coordinates[0])
+                latitude = float(coordinates[1])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                not math.isfinite(latitude)
+                or not math.isfinite(longitude)
+                or not -90 <= latitude <= 90
+                or not -180 <= longitude <= 180
+            ):
                 continue
 
-            lon_c, lat_c = coords[0], coords[1]
-            name = props.get("name") or props.get("city") or ""
+            name = next(
+                (
+                    value.strip()
+                    for key in ("name", "locality", "district", "city")
+                    if isinstance((value := properties.get(key)), str) and value.strip()
+                ),
+                "",
+            )
+            display_keys = (
+                "name", "housenumber", "street", "locality", "district",
+                "suburb", "city", "county", "state", "country",
+            )
             display_parts = [
-                props.get("name", ""),
-                props.get("street", ""),
-                props.get("city", ""),
-                props.get("state", ""),
-                props.get("country", ""),
+                value.strip()
+                for key in display_keys
+                if isinstance((value := properties.get(key)), str) and value.strip()
             ]
-            display_name = ", ".join(p for p in display_parts if p)
+            display_name = ", ".join(dict.fromkeys(display_parts))
 
-            place_type = props.get("type") or props.get("osm_value") or ""
-            osm_type = props.get("osm_type") or ""
-
+            place_type = properties.get("type") or properties.get("osm_value") or ""
+            osm_type = properties.get("osm_type") or ""
             results.append(
                 PlaceResult(
                     name=name,
-                    latitude=float(lat_c),
-                    longitude=float(lon_c),
+                    latitude=latitude,
+                    longitude=longitude,
                     display_name=display_name,
-                    place_type=place_type,
-                    osm_type=osm_type,
+                    place_type=place_type if isinstance(place_type, str) else "",
+                    osm_type=osm_type if isinstance(osm_type, str) else "",
                 )
             )
+        if features and not results:
+            raise PhotonProviderError("Photon returned no valid search results")
         return results

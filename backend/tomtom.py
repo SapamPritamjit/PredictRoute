@@ -41,6 +41,7 @@ DEFAULT_BATCH_TIMEOUT = 8.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BASE_DELAY = 0.25
 DEFAULT_RETRY_MAX_DELAY = 2.0
+DEFAULT_CIRCUIT_BREAKER_RESET_SECONDS = 30.0
 SEGMENT_CACHE_TTL = 60.0
 
 
@@ -105,6 +106,29 @@ class RequestRateLimiter:
                 self._sleep(delay)
 
 
+class _BatchTelemetry:
+    """Thread-safe per-batch transport counters; never contains credentials."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._values = {
+            "cache_hits": 0,
+            "http_requests": 0,
+            "retry_count": 0,
+            "rate_wait_seconds": 0.0,
+            "http_seconds": 0.0,
+        }
+
+    def add(self, **values) -> None:
+        with self._lock:
+            for key, value in values.items():
+                self._values[key] += value
+
+    def snapshot(self) -> dict[str, int | float]:
+        with self._lock:
+            return dict(self._values)
+
+
 class FlowBatchResult(dict[int, "FlowSegment"]):
     """Dict-compatible results with explicit batch completeness metadata."""
 
@@ -121,8 +145,10 @@ class FlowBatchResult(dict[int, "FlowSegment"]):
         attempted: bool = True,
         cancelled: bool = False,
         deadline_expired: bool = False,
+        metrics: dict[str, int | float] | None = None,
     ):
         super().__init__(values or {})
+        self.metrics = dict(metrics or {})
         self.requested_count = requested_count
         self.succeeded_count = len(self)
         self.failed_count = failed_count
@@ -184,6 +210,7 @@ class TomTomClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
         retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
+        circuit_breaker_reset_seconds: float = DEFAULT_CIRCUIT_BREAKER_RESET_SECONDS,
         connect_timeout: float | None = None,
         read_timeout: float | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -217,6 +244,8 @@ class TomTomClient:
             or retry_max_delay < 0
         ):
             raise ValueError("retry delays must be finite and non-negative")
+        if not math.isfinite(circuit_breaker_reset_seconds) or circuit_breaker_reset_seconds <= 0:
+            raise ValueError("circuit_breaker_reset_seconds must be finite and positive")
 
         self.timeout = timeout
         self.connect_timeout = timeout if connect_timeout is None else connect_timeout
@@ -238,6 +267,7 @@ class TomTomClient:
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
+        self.circuit_breaker_reset_seconds = circuit_breaker_reset_seconds
         self._clock = clock
         self._sleeper = sleeper
         self._rate_limiter = RequestRateLimiter(
@@ -255,6 +285,7 @@ class TomTomClient:
         self._last_query_time: float = 0.0
         self._consecutive_failures: int = 0
         self._circuit_open: bool = False
+        self._circuit_open_until: float | None = None
         self._lock = threading.RLock()
         self._capacity = threading.Condition()
         self._inflight_tasks = 0
@@ -423,20 +454,25 @@ class TomTomClient:
         )
 
     def _record_failure(self):
-        """Record a failure and open circuit breaker if threshold exceeded."""
+        """Record a failure and open the breaker for a bounded cooldown."""
         with self._lock:
             self._consecutive_failures += 1
             if self._consecutive_failures >= self.CIRCUIT_BREAKER_THRESHOLD:
+                was_open = self._circuit_open
                 self._circuit_open = True
-                logger.warning(
-                    "TomTom circuit breaker opened after %d consecutive failures",
-                    self._consecutive_failures,
-                )
+                self._circuit_open_until = self._clock() + self.circuit_breaker_reset_seconds
+                if not was_open:
+                    logger.warning(
+                        "TomTom circuit breaker opened after %d consecutive failures",
+                        self._consecutive_failures,
+                    )
 
     def _record_success(self):
-        """Reset failure counter on success."""
+        """Reset the failure counter and close any open circuit."""
         with self._lock:
             self._consecutive_failures = 0
+            self._circuit_open = False
+            self._circuit_open_until = None
 
     @staticmethod
     def _retry_after_seconds(value: object) -> float | None:
@@ -491,6 +527,7 @@ class TomTomClient:
         *,
         deadline: float | None,
         cancellation: threading.Event | None = None,
+        telemetry: _BatchTelemetry | None = None,
     ) -> Optional[FlowSegment]:
         """Perform paced HTTP requests, retrying only bounded 429 responses."""
         retries_used = 0
@@ -498,16 +535,34 @@ class TomTomClient:
             if cancellation is not None and cancellation.is_set():
                 return None
             with self._lock:
+                if (
+                    self._circuit_open
+                    and self._circuit_open_until is not None
+                    and self._clock() >= self._circuit_open_until
+                ):
+                    self._circuit_open = False
+                    self._circuit_open_until = None
+                    self._consecutive_failures = 0
+                    logger.info("TomTom circuit breaker cooldown elapsed; allowing a probe")
                 if self._circuit_open or self._closing or self._closed:
                     return None
 
-            if not self._rate_limiter.acquire(
+            rate_wait_started = self._clock()
+            acquired = self._rate_limiter.acquire(
                 deadline=deadline, cancellation=cancellation
-            ):
+            )
+            if telemetry is not None:
+                telemetry.add(
+                    rate_wait_seconds=max(0.0, self._clock() - rate_wait_started)
+                )
+            if not acquired:
                 return None
 
             if not self._begin_http_request():
                 return None
+            http_started = self._clock()
+            if telemetry is not None:
+                telemetry.add(http_requests=1)
             try:
                 client = self._get_client()
                 response = client.get(
@@ -537,6 +592,8 @@ class TomTomClient:
                 self._record_failure()
                 return None
             finally:
+                if telemetry is not None:
+                    telemetry.add(http_seconds=max(0.0, self._clock() - http_started))
                 self._end_http_request()
 
             if response.status_code == 429:
@@ -546,6 +603,8 @@ class TomTomClient:
                     return None
 
                 retries_used += 1
+                if telemetry is not None:
+                    telemetry.add(retry_count=1)
                 headers = getattr(response, "headers", {})
                 retry_after = self._retry_after_seconds(
                     headers.get("Retry-After") if hasattr(headers, "get") else None
@@ -605,15 +664,20 @@ class TomTomClient:
         *,
         deadline: float | None = None,
         cancellation: threading.Event | None = None,
+        telemetry: _BatchTelemetry | None = None,
     ) -> Optional[FlowSegment]:
         """Query one segment, using the segment and point caches first."""
         cached = self._get_segment_cached(seg_id)
         if cached is not None:
+            if telemetry is not None:
+                telemetry.add(cache_hits=1)
             return cached
 
         cache_key = self._cache_key(lat, lon)
         cached = self._get_cached(cache_key)
         if cached is not None:
+            if telemetry is not None:
+                telemetry.add(cache_hits=1)
             cached.segment_id = seg_id
             self._set_segment_cached(seg_id, cached)
             return cached
@@ -628,6 +692,7 @@ class TomTomClient:
             lon,
             deadline=deadline,
             cancellation=cancellation,
+            telemetry=telemetry,
         )
         if result is not None:
             result.segment_id = seg_id
@@ -676,6 +741,7 @@ class TomTomClient:
         midpoint: tuple[float, float],
         deadline: float,
         cancellation: threading.Event,
+        telemetry: _BatchTelemetry,
     ) -> tuple[Optional[FlowSegment], float]:
         flow = self._query_single_segment(
             seg_id,
@@ -683,6 +749,7 @@ class TomTomClient:
             midpoint[1],
             deadline=deadline,
             cancellation=cancellation,
+            telemetry=telemetry,
         )
         return flow, self._clock()
 
@@ -692,6 +759,7 @@ class TomTomClient:
         midpoint: tuple[float, float],
         deadline: float,
         cancellation: threading.Event,
+        telemetry: _BatchTelemetry,
     ) -> Future | None:
         try:
             executor = self._get_executor()
@@ -701,6 +769,7 @@ class TomTomClient:
                 midpoint,
                 deadline,
                 cancellation,
+                telemetry,
             )
         except RuntimeError:
             self._release_worker_slot()
@@ -727,6 +796,7 @@ class TomTomClient:
         """
         started_at = self._clock()
         deadline = started_at + self.batch_timeout
+        telemetry = _BatchTelemetry()
         query_ids = [sid for sid in segment_ids if sid in midpoints]
         sampled = len(query_ids) > max_queries
         if max_queries <= 0:
@@ -746,6 +816,7 @@ class TomTomClient:
                 not_started_count=len(query_ids),
                 sampled=sampled,
                 attempted=False,
+                metrics=telemetry.snapshot(),
             )
             result.status = "not_attempted"
             return result
@@ -756,6 +827,7 @@ class TomTomClient:
             cached = self._get_segment_cached(seg_id)
             if cached is not None:
                 results[seg_id] = cached
+                telemetry.add(cache_hits=1)
             else:
                 uncached_ids.append(seg_id)
 
@@ -765,6 +837,7 @@ class TomTomClient:
                 requested_count=len(query_ids),
                 sampled=sampled,
                 attempted=bool(query_ids),
+                metrics=telemetry.snapshot() | {"uncached_count": 0},
             )
 
         cancellation = threading.Event()
@@ -820,7 +893,7 @@ class TomTomClient:
                         break
                     seg_id = uncached_ids[next_index]
                     future = self._submit_segment(
-                        seg_id, midpoints[seg_id], deadline, cancellation
+                        seg_id, midpoints[seg_id], deadline, cancellation, telemetry
                     )
                     if future is None:
                         break
@@ -835,7 +908,7 @@ class TomTomClient:
                     ):
                         seg_id = uncached_ids[next_index]
                         future = self._submit_segment(
-                            seg_id, midpoints[seg_id], deadline, cancellation
+                            seg_id, midpoints[seg_id], deadline, cancellation, telemetry
                         )
                         if future is not None:
                             pending[future] = seg_id
@@ -899,6 +972,7 @@ class TomTomClient:
             attempted=bool(uncached_ids) or bool(results),
             cancelled=was_cancelled,
             deadline_expired=(not was_cancelled and deadline_reached),
+            metrics=telemetry.snapshot() | {"uncached_count": len(uncached_ids)},
         )
         logger.debug(
             "TomTom concurrent: %d/%d completed, status=%s in %.2fs",

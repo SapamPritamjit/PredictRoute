@@ -59,6 +59,10 @@ DELHI_DEST = {"lat": 28.6280, "lon": 77.2195}
 DEMO_ORIGIN = {"lat": 28.5692, "lon": 77.2090}  # Delhi demo location
 AIIMS_DEST = {"lat": 28.5643, "lon": 77.2155}   # ~491m from nearest node
 LONDON = {"lat": 51.5074, "lon": -0.1278}
+# First Photon results for the named places in the reported route test.
+LOTUS_TEMPLE = {"lat": 28.5533633, "lon": 77.2586061}
+LOTUS_TEMPLE_ROAD = {"lat": 28.5530165, "lon": 77.2618916}
+CONNAUGHT_PLACE = {"lat": 28.6317695, "lon": 77.2193804}
 REPLAY_DT = "2024-08-27 08:00"
 FORECAST_DT = "2024-09-01 08:00"
 
@@ -258,6 +262,31 @@ class TestOutOfRangeSnap:
         ))
         assert resp.status_code == 400
         assert "Origin" in resp.json()["detail"]
+
+
+class TestLotusTempleGraphCoverage:
+    def test_lotus_temple_centroid_fails_closed_outside_400m_snap_radius(self, client):
+        resp = client.post("/route", json=_base_payload(
+            origin_lat=LOTUS_TEMPLE["lat"], origin_lon=LOTUS_TEMPLE["lon"],
+            dest_lat=CONNAUGHT_PLACE["lat"], dest_lon=CONNAUGHT_PLACE["lon"],
+        ))
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "Origin" in detail
+        assert "516 m away" in detail
+        assert "400 m snap radius" in detail
+
+    def test_lotus_temple_road_result_routes_without_relaxing_snap_radius(self, client):
+        resp = client.post("/route", json=_base_payload(
+            origin_lat=LOTUS_TEMPLE_ROAD["lat"], origin_lon=LOTUS_TEMPLE_ROAD["lon"],
+            dest_lat=CONNAUGHT_PLACE["lat"], dest_lon=CONNAUGHT_PLACE["lon"],
+        ))
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "success"
+        assert data["origin_snap_distance_m"] < 400.0
+        assert data["destination_snap_distance_m"] < 400.0
+        assert data["distance_km"] > 0
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -731,26 +760,87 @@ class TestVehicleEnergyAPI:
         )
         assert vehicle.battery_capacity_kwh is None
 
-    def test_05_request_without_vehicle(self, client):
-        """Request without vehicle returns HTTP 200 and contains no energy fields."""
-        resp = client.post("/route", json=_base_payload())
-        assert resp.status_code == 200
-        data = resp.json()
-
-        # Check no energy fields at top level
-        energy_fields_top = ["energy_consumption", "energy_unit", "efficiency",
-                           "efficiency_unit", "energy_price_inr", "energy_cost_inr",
-                           "battery_percent_consumed"]
-        for field in energy_fields_top:
-            assert field not in data, f"Unexpected top-level energy field: {field}"
-
-        # Check route_options have no energy fields
+    def test_05_request_without_vehicle_uses_backend_defaults(self, client):
+        """A normal route request uses the configured Car + Petrol estimate."""
+        response = client.post("/route", json=_base_payload())
+        assert response.status_code == 200
+        data = response.json()
         route_option = data["route_options"][0]
-        energy_fields_route = ["energy_consumption", "energy_unit", "efficiency",
-                              "efficiency_unit", "energy_price_inr", "energy_cost_inr",
-                              "battery_percent_consumed"]
-        for field in energy_fields_route:
-            assert field not in route_option, f"Unexpected route option energy field: {field}"
+
+        assert data["energy_profile"]["travel_mode"] == "car"
+        assert data["energy_profile"]["vehicle_category"] == "car"
+        assert data["energy_profile"]["energy_type"] == "petrol"
+        assert data["energy_profile"]["estimate_available"] is True
+        assert route_option["efficiency"] == 15.0
+        assert route_option["efficiency_unit"] == "km/L"
+        assert route_option["energy_price_inr"] == 95.0
+        assert route_option["energy_price_unit"] == "INR/L"
+        assert route_option["price_is_live"] is False
+        assert route_option["energy_distance_basis"] == "graph_routed_distance_km"
+        assert "energy_estimates" in route_option
+
+    def test_all_supported_energy_profiles_are_returned_for_each_route_option(self, client):
+        response = client.post("/route", json=_base_payload(
+            travel_mode="motorcycle", energy_type="electric",
+        ))
+        assert response.status_code == 200
+        data = response.json()
+        assert data["energy_profile"]["travel_mode"] == "motorcycle"
+        assert data["energy_profile"]["vehicle_category"] == "motorcycle"
+        assert data["energy_profile"]["energy_type"] == "electric"
+        assert data["energy_profile"]["estimate_available"] is True
+
+        expected_profiles = {
+            ("car", "petrol"): (15.0, "km/L", 95.0, "INR/L", "L"),
+            ("car", "diesel"): (18.0, "km/L", 88.0, "INR/L", "L"),
+            ("car", "electric"): (15.0, "kWh/100km", 8.0, "INR/kWh", "kWh"),
+            ("motorcycle", "petrol"): (40.0, "km/L", 95.0, "INR/L", "L"),
+            ("motorcycle", "electric"): (4.0, "kWh/100km", 8.0, "INR/kWh", "kWh"),
+        }
+        for option in data["route_options"]:
+            distance_km = option["graph_routed_distance_km"]
+            for (category, energy_type), values in expected_profiles.items():
+                efficiency, efficiency_unit, price, price_unit, energy_unit = values
+                estimate = option["energy_estimates"][category][energy_type]
+                consumption = (
+                    distance_km * efficiency / 100
+                    if energy_type == "electric"
+                    else distance_km / efficiency
+                )
+                assert estimate["efficiency"] == efficiency
+                assert estimate["efficiency_unit"] == efficiency_unit
+                assert estimate["energy_price_inr"] == price
+                assert estimate["price_unit"] == price_unit
+                assert estimate["energy_price_unit"] == price_unit
+                assert estimate["currency"] == "INR"
+                assert estimate["reference_location"] == "Delhi, India"
+                assert estimate["price_is_live"] is False
+                assert estimate["is_approximate"] is True
+                assert estimate["energy_unit"] == energy_unit
+                assert estimate["energy_consumption"] == pytest.approx(consumption)
+                assert estimate["energy_cost_inr"] == pytest.approx(consumption * price)
+                assert estimate["energy_distance_basis"] == "graph_routed_distance_km"
+
+        primary = data["route_options"][0]["energy_estimates"]["motorcycle"]["electric"]
+        for key in (
+            "energy_consumption", "energy_unit", "efficiency", "efficiency_unit",
+            "energy_price_inr", "energy_price_unit", "energy_cost_inr",
+            "reference_location", "estimate_basis",
+        ):
+            assert data[key] == primary[key]
+
+    @pytest.mark.parametrize("travel_mode", ["bus", "bicycle", "walking"])
+    def test_unsupported_travel_modes_have_no_active_energy_estimate(self, client, travel_mode):
+        response = client.post("/route", json=_base_payload(
+            travel_mode=travel_mode, energy_type="electric",
+        ))
+        assert response.status_code == 200
+        data = response.json()
+        assert data["energy_profile"]["estimate_available"] is False
+        assert data["energy_profile"]["assumptions"] is None
+        assert data["energy_profile"]["unavailable_reason"] == "unsupported_travel_mode"
+        assert "energy_consumption" not in data
+        assert all("energy_consumption" not in option for option in data["route_options"])
 
     def test_06_invalid_category_returns_422(self, client):
         """Invalid category returns HTTP 422."""
@@ -1050,3 +1140,29 @@ class TestVehicleEnergyAPI:
 
             # Note: distance, eta, and other metrics may differ slightly due to vehicle-specific calculations
             # but objectives and costs should be identical
+
+class TestFrontendEntrySelection:
+    def test_react_build_entry_is_preferred_without_replacing_legacy_entry(self, tmp_path, monkeypatch):
+        from backend import api as api_mod
+
+        legacy = tmp_path / "index.html"
+        react = tmp_path / "react-index.html"
+        legacy.write_text("legacy", encoding="utf-8")
+        react.write_text("react", encoding="utf-8")
+        monkeypatch.setattr(api_mod, "_FRONTEND_DIR", tmp_path)
+
+        response = api_mod.serve_index()
+
+        assert Path(response.path) == react
+        assert legacy.read_text(encoding="utf-8") == "legacy"
+
+    def test_legacy_entry_is_fallback_before_a_react_build(self, tmp_path, monkeypatch):
+        from backend import api as api_mod
+
+        legacy = tmp_path / "index.html"
+        legacy.write_text("legacy", encoding="utf-8")
+        monkeypatch.setattr(api_mod, "_FRONTEND_DIR", tmp_path)
+
+        response = api_mod.serve_index()
+
+        assert Path(response.path) == legacy

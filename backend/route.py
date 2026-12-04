@@ -35,8 +35,22 @@ import pandas as pd
 
 if __package__:
     from .artifact_paths import DEFAULT_ARTIFACT_ROOT, artifact_path
+    from .road_geometry import (
+        InvalidRoadGeometryError,
+        MissingRoadGeometryError,
+        RoadGeometryStore,
+        coordinate_distance_m,
+        orient_geometry_for_edge,
+    )
 else:  # Preserve evaluation scripts that import route from backend/ directly.
     from artifact_paths import DEFAULT_ARTIFACT_ROOT, artifact_path
+    from road_geometry import (
+        InvalidRoadGeometryError,
+        MissingRoadGeometryError,
+        RoadGeometryStore,
+        coordinate_distance_m,
+        orient_geometry_for_edge,
+    )
 
 # ── Project root (backend/ is one level below root) ──────────────
 PROJECT_ROOT = DEFAULT_ARTIFACT_ROOT
@@ -1069,25 +1083,60 @@ def reconstruct_path(path_edges: list[WeightedEdge]) -> list[dict]:
 def build_route_coordinates(
     path_edges: list[WeightedEdge],
     nodes: Mapping,
+    geometry_store: RoadGeometryStore | None = None,
 ) -> list[list[float]]:
-    """Build the ordered ``[lat, lon]`` sequence for a route.
+    """Build ordered ``[lat, lon]`` coordinates from road shapes when supplied.
 
-    ``nodes`` maps ``node_id -> (lon, lat)``. The returned order matches the
-    original API inline reconstruction: first edge's from_node, then every
-    edge's to_node.
+    ``nodes`` maps ``node_id -> (lon, lat)``. A missing store retains the
+    legacy node-only representation for non-serving callers; serving route
+    generation supplies the validated sidecar store and raises on missing or
+    misaligned geometry rather than fabricating road points.
     """
     if not path_edges:
         return []
 
-    coords: list[list[float]] = []
-    start_coord = nodes.get(path_edges[0].from_node)
-    if start_coord is not None:
-        coords.append([start_coord[1], start_coord[0]])
+    if geometry_store is None:
+        coords: list[list[float]] = []
+        start_coord = nodes.get(path_edges[0].from_node)
+        if start_coord is not None:
+            coords.append([start_coord[1], start_coord[0]])
+        for we in path_edges:
+            node_coord = nodes.get(we.to_node)
+            if node_coord is not None:
+                coords.append([node_coord[1], node_coord[0]])
+        return coords
 
-    for we in path_edges:
-        node_coord = nodes.get(we.to_node)
-        if node_coord is not None:
-            coords.append([node_coord[1], node_coord[0]])
+    coords = []
+    for edge in path_edges:
+        if edge.edge_type == "synthetic_reverse":
+            segment_id = edge.parent_segment_id
+            if segment_id is None:
+                raise MissingRoadGeometryError(
+                    f"Synthetic reverse edge {edge.edge_key} has no parent segment ID"
+                )
+        elif edge.edge_type == "observed":
+            segment_id = edge.segment_id
+        else:
+            raise InvalidRoadGeometryError(
+                f"Unsupported edge type {edge.edge_type!r} for edge {edge.edge_key}"
+            )
+
+        geometry = geometry_store.get(segment_id)
+        if geometry is None:
+            raise MissingRoadGeometryError(
+                f"No original road geometry for segment {segment_id} "
+                f"(edge {edge.from_node}->{edge.to_node})"
+            )
+        oriented = orient_geometry_for_edge(
+            geometry, edge.from_node, edge.to_node, nodes
+        )
+        for point_index, (lon, lat) in enumerate(oriented):
+            coordinate = [lat, lon]
+            if coords and point_index == 0:
+                previous_lon_lat = (coords[-1][1], coords[-1][0])
+                if coordinate_distance_m(previous_lon_lat, (lon, lat)) <= 0.05:
+                    continue
+            coords.append(coordinate)
     return coords
 
 
@@ -1191,6 +1240,8 @@ def generate_route_options(
     weighted_adj: Mapping[int, Sequence[WeightedEdge]],
     departure_datetime: str = "",
     mode: str = "",
+    geometry_store: RoadGeometryStore | None = None,
+    diagnostics: dict[str, float] | None = None,
 ) -> list[RouteResult]:
     """Generate up to three unique route alternatives on one graph snapshot.
 
@@ -1206,8 +1257,12 @@ def generate_route_options(
     """
     options: list[RouteResult] = []
     seen_signatures: set[tuple[str, ...]] = set()
+    search_seconds = 0.0
+    metrics_seconds = 0.0
+    geometry_seconds = 0.0
 
     for option_id, label, objective, cost_unit, cost_fn in ROUTE_OBJECTIVES:
+        search_started = time.perf_counter()
         objective_cost, path_edges = dijkstra(
             start_node,
             dest_node,
@@ -1215,6 +1270,7 @@ def generate_route_options(
             graph.scc_nodes,
             cost_fn=cost_fn,
         )
+        search_seconds += time.perf_counter() - search_started
 
         signature = tuple(we.edge_key for we in path_edges)
         if signature in seen_signatures:
@@ -1224,6 +1280,7 @@ def generate_route_options(
         # ETA basis is ALWAYS the original predicted travel-time weight.
         predicted_time_seconds = sum(we.weight_seconds for we in path_edges)
 
+        metrics_started = time.perf_counter()
         result = compute_route_metrics(
             path_edges,
             predicted_time_seconds,
@@ -1232,14 +1289,26 @@ def generate_route_options(
             departure_datetime,
             mode,
         )
+        metrics_seconds += time.perf_counter() - metrics_started
         result.option_id = option_id
         result.label = label
         result.objective = objective
         result.optimization_cost = objective_cost
         result.optimization_cost_unit = cost_unit
-        result.route_coordinates = build_route_coordinates(path_edges, graph.nodes)
+        geometry_started = time.perf_counter()
+        result.route_coordinates = build_route_coordinates(
+            path_edges, graph.nodes, geometry_store
+        )
+        geometry_seconds += time.perf_counter() - geometry_started
         result.warnings.append(WEIGHT_SNAPSHOT_WARNING)
         options.append(result)
+
+    if diagnostics is not None:
+        diagnostics.update({
+            "search_seconds": search_seconds,
+            "metrics_seconds": metrics_seconds,
+            "geometry_seconds": geometry_seconds,
+        })
 
     return options
 

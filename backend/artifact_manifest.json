@@ -22,8 +22,8 @@
     "largest_scc_node_count": 18865
   },
   "artifact_totals": {
-    "required_bytes": 955016783,
-    "including_optional_replay_bytes": 1156840933
+    "required_bytes": 957646415,
+    "including_optional_replay_bytes": 1159470565
   },
   "artifacts": [
     {
@@ -65,6 +65,14 @@
       "status": "required",
       "required_for": "startup",
       "purpose": "Directed road-edge attributes loaded by backend.route.load_graph."
+    },
+    {
+      "path": "cleaned/graph/route_geometries.sqlite",
+      "size_bytes": 2629632,
+      "sha256": "33a32c32739e2f775b7161c7da8f93ba1c6887a762cd031cdc9895d608f81773",
+      "status": "required",
+      "required_for": "startup",
+      "purpose": "Original LineString coordinates used for route rendering only."
     },
     {
       "path": "catboost_model.pkl",

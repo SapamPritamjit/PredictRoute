@@ -738,8 +738,18 @@ class TestApiResponse:
         monkeypatch.setattr(route_mod, "dijkstra", track_dijkstra)
         data = api_mod.post_route(_api_request(api_mod))
 
-        assert len(weighted_snapshots) == 3
-        assert all(snapshot is weighted_snapshots[0] for snapshot in weighted_snapshots)
+        assert len(weighted_snapshots) == 6
+        candidate_route_snapshots = weighted_snapshots[:3]
+        final_route_snapshots = weighted_snapshots[3:]
+        assert all(
+            snapshot is candidate_route_snapshots[0]
+            for snapshot in candidate_route_snapshots
+        )
+        assert all(
+            snapshot is final_route_snapshots[0]
+            for snapshot in final_route_snapshots
+        )
+        assert candidate_route_snapshots[0] is not final_route_snapshots[0]
         assert all(option["traffic_coverage_status"] == "full" for option in data["route_options"])
 
     def test_synthetic_reverse_coverage_uses_parent_segment_id(self):

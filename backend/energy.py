@@ -8,6 +8,183 @@ with synthetic data in complete isolation.
 import math
 
 
+# Approximate defaults live in one configuration table so they can be reviewed
+# or replaced without changing route handlers. Prices are rounded Delhi
+# reference assumptions, not live market or utility-tariff data. Efficiency
+# figures are representative planning estimates, not claims about a specific
+# vehicle's real-world mileage.
+DEFAULT_ENERGY_PROFILES = {
+    "car": {
+        "petrol": {
+            "efficiency": 15.0,
+            "efficiency_unit": "km/L",
+            "energy_price_inr": 95.0,
+            "price_unit": "INR/L",
+            "currency": "INR",
+            "reference_location": "Delhi, India",
+            "estimate_basis": (
+                "Illustrative urban car efficiency; approximate rounded Delhi "
+                "petrol reference price, configured locally and not live."
+            ),
+            "price_is_live": False,
+        },
+        "diesel": {
+            "efficiency": 18.0,
+            "efficiency_unit": "km/L",
+            "energy_price_inr": 88.0,
+            "price_unit": "INR/L",
+            "currency": "INR",
+            "reference_location": "Delhi, India",
+            "estimate_basis": (
+                "Illustrative urban car efficiency; approximate rounded Delhi "
+                "diesel reference price, configured locally and not live."
+            ),
+            "price_is_live": False,
+        },
+        "electric": {
+            "efficiency": 15.0,
+            "efficiency_unit": "kWh/100km",
+            "energy_price_inr": 8.0,
+            "price_unit": "INR/kWh",
+            "currency": "INR",
+            "reference_location": "Delhi, India",
+            "estimate_basis": (
+                "Illustrative compact-car road energy use; approximate blended "
+                "Delhi electricity reference price, not a live tariff."
+            ),
+            "price_is_live": False,
+        },
+    },
+    "motorcycle": {
+        "petrol": {
+            "efficiency": 40.0,
+            "efficiency_unit": "km/L",
+            "energy_price_inr": 95.0,
+            "price_unit": "INR/L",
+            "currency": "INR",
+            "reference_location": "Delhi, India",
+            "estimate_basis": (
+                "Illustrative urban motorcycle efficiency; approximate rounded "
+                "Delhi petrol reference price, configured locally and not live."
+            ),
+            "price_is_live": False,
+        },
+        "electric": {
+            "efficiency": 4.0,
+            "efficiency_unit": "kWh/100km",
+            "energy_price_inr": 8.0,
+            "price_unit": "INR/kWh",
+            "currency": "INR",
+            "reference_location": "Delhi, India",
+            "estimate_basis": (
+                "Illustrative electric-motorcycle road energy use; approximate "
+                "blended Delhi electricity reference price, not a live tariff."
+            ),
+            "price_is_live": False,
+        },
+    },
+}
+
+TRAVEL_MODE_VEHICLE_CATEGORIES = {
+    "car": "car",
+    "motorcycle": "motorcycle",
+}
+
+
+def _valid_profile(profile: object, energy_type: str) -> bool:
+    if not isinstance(profile, dict):
+        return False
+    efficiency = profile.get("efficiency")
+    price = profile.get("energy_price_inr")
+    expected_efficiency_unit = "kWh/100km" if energy_type == "electric" else "km/L"
+    expected_price_unit = "INR/kWh" if energy_type == "electric" else "INR/L"
+    return (
+        isinstance(efficiency, (int, float))
+        and not isinstance(efficiency, bool)
+        and math.isfinite(efficiency)
+        and efficiency > 0
+        and profile.get("efficiency_unit") == expected_efficiency_unit
+        and isinstance(price, (int, float))
+        and not isinstance(price, bool)
+        and math.isfinite(price)
+        and price >= 0
+        and profile.get("price_unit") == expected_price_unit
+        and isinstance(profile.get("currency"), str)
+        and bool(profile["currency"].strip())
+        and isinstance(profile.get("reference_location"), str)
+        and bool(profile["reference_location"].strip())
+        and isinstance(profile.get("estimate_basis"), str)
+        and bool(profile["estimate_basis"].strip())
+        and isinstance(profile.get("price_is_live"), bool)
+    )
+
+
+def get_energy_profile_defaults(
+    vehicle_category: str,
+    energy_type: str,
+    profiles: dict | None = None,
+) -> dict | None:
+    """Return a validated copy of one configured profile, or ``None``.
+
+    Passing ``profiles`` lets configuration validation be tested without
+    mutating the centralized production defaults.
+    """
+    configured_profiles = DEFAULT_ENERGY_PROFILES if profiles is None else profiles
+    if not isinstance(configured_profiles, dict):
+        return None
+    category_profiles = configured_profiles.get(vehicle_category)
+    if not isinstance(category_profiles, dict):
+        return None
+    profile = category_profiles.get(energy_type)
+    if not isinstance(profile, dict) or not _valid_profile(profile, energy_type):
+        return None
+    return profile.copy()
+
+
+def energy_estimates_for_distance(
+    distance_km: float,
+    profiles: dict | None = None,
+) -> dict[str, dict[str, dict]]:
+    """Calculate every valid configured estimate for one graph route.
+
+    Invalid or missing profiles are omitted rather than silently replaced by
+    a different assumption. The API can then mark that selected estimate as
+    unavailable while still returning any other valid profiles.
+    """
+    configured_profiles = DEFAULT_ENERGY_PROFILES if profiles is None else profiles
+    estimates: dict[str, dict[str, dict]] = {}
+    if not isinstance(configured_profiles, dict):
+        return estimates
+    for category, energy_types in configured_profiles.items():
+        if not isinstance(energy_types, dict):
+            continue
+        for energy_type in energy_types:
+            profile = get_energy_profile_defaults(category, energy_type, configured_profiles)
+            if profile is None:
+                continue
+            try:
+                calculation = calculate_energy(
+                    energy_type=energy_type,
+                    efficiency=profile["efficiency"],
+                    energy_price=profile["energy_price_inr"],
+                    battery_capacity_kwh=None,
+                    distance_km=distance_km,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            estimate = {
+                **profile,
+                **calculation,
+                "vehicle_category": category,
+                "energy_type": energy_type,
+                "energy_price_unit": profile["price_unit"],
+                "energy_distance_basis": "graph_routed_distance_km",
+                "is_approximate": True,
+            }
+            estimates.setdefault(category, {})[energy_type] = estimate
+    return estimates
+
+
 def calculate_energy(energy_type: str, efficiency: float, energy_price: float,
                      battery_capacity_kwh: float | None, distance_km: float) -> dict:
     """Calculate energy metrics for a given vehicle profile and distance.
@@ -18,9 +195,9 @@ def calculate_energy(energy_type: str, efficiency: float, energy_price: float,
     Returns dict with consistent keys for all energy types:
     - energy_consumption: float — calculated consumption amount
     - energy_unit: str — "L", "kg", or "kWh" (backend-derived)
-    - efficiency: float — user-provided value (unchanged)
+    - efficiency: float — supplied/configured value (unchanged)
     - efficiency_unit: str — "km/L", "km/kg", or "kWh/100km" (backend-derived)
-    - energy_price_inr: float — user-provided price per consumption unit
+    - energy_price_inr: float — supplied/configured price per consumption unit
     - energy_cost_inr: float — energy_consumption * energy_price
     - battery_percent_consumed: float or None — EV only when battery supplied
 
@@ -123,7 +300,7 @@ def calculate_energy(energy_type: str, efficiency: float, energy_price: float,
 
     # ----- Electric -----
     if energy_type == "electric":
-        # Efficiency is user-provided in kWh/100km
+        # Electric efficiency is expressed in kWh/100km.
         # consumption = distance_km * efficiency / 100 (kWh)
         consumption = distance_km * efficiency / 100.0
 

@@ -1,0 +1,38 @@
+export const RESOURCE_BUDGETS = Object.freeze({
+  map: Object.freeze({
+    tileBuffer: 1,
+  }),
+  poi: Object.freeze({
+    discoveryZoom: 13,
+    baseCellLatitudeDegrees: 0.04,
+    baseCellLongitudeDegrees: 0.05,
+    maxCellsPerViewport: 24,
+    maxAreaKm2: 250,
+    fetchedPerCell: 150,
+    cacheTtlMs: 5 * 60 * 1000,
+    cacheMaxCells: 64,
+    cacheMaxPois: 3000,
+    renderedNeighborhoodPois: 150,
+    streetRenderZoom: 14,
+    renderedStreetPois: 500,
+    debounceMs: 300,
+    maxConcurrentRequests: 2,
+    requestTimeoutMs: 10_000,
+    routeCorridorMeters: 500,
+    overpassQueryTimeoutSeconds: 8,
+    retryCount: 1,
+    retryBaseDelayMs: 500,
+    retryMaxDelayMs: 2500,
+    providerCacheEntries: 32,
+  }),
+  routing: Object.freeze({
+    requestTimeoutMs: 15_000,
+  }),
+  autocomplete: Object.freeze({
+    debounceMs: 300,
+    cacheTtlMs: 2 * 60 * 1000,
+    cacheEntries: 24,
+    maxSuggestions: 5,
+    requestTimeoutMs: 7000,
+  }),
+});

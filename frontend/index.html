@@ -59,9 +59,9 @@
           </div>
         </div>
         <div class="datetime-row">
-          <label for="datetime-input">Departure:</label>
+          <label for="datetime-input">Departure (IST):</label>
           <input type="datetime-local" id="datetime-input" step="3600" />
-          <span class="datetime-hint">Hourly snapshots (minutes = 00)</span>
+          <span class="datetime-hint">All times IST (UTC+05:30); hourly snapshots</span>
         </div>
         <button id="btn-route" class="btn btn-primary" disabled>Find Route</button>
         <div id="route-status" class="status hidden"></div>
@@ -91,6 +91,17 @@
     </div>
 
     <div id="map-layer-message" class="map-layer-message hidden" role="status" aria-live="polite"></div>
+
+    <section class="poi-discovery-control" aria-label="Nearby place discovery">
+      <h2>Nearby places</h2>
+      <div id="poi-category-buttons" class="poi-category-buttons" role="group" aria-label="Nearby place category">
+        <button type="button" class="poi-category-button" data-poi-category="shops" aria-pressed="false">Shops</button>
+        <button type="button" class="poi-category-button" data-poi-category="hospitals" aria-pressed="false">Hospitals</button>
+        <button type="button" class="poi-category-button" data-poi-category="markets" aria-pressed="false">Markets</button>
+        <button type="button" class="poi-category-button" data-poi-category="parking" aria-pressed="false">Parking</button>
+      </div>
+      <div id="poi-discovery-status" class="poi-discovery-status" role="status" aria-live="polite">Choose a category to search this map area.</div>
+    </section>
 
     <aside id="place-details-panel" class="place-details-panel hidden" aria-labelledby="place-details-heading">
       <div class="place-details-header">
